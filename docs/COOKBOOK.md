@@ -77,7 +77,7 @@ The corpus is not only a measurement. It found real bugs, and they are fixed:
   group, so a derivation with a block matrix that carried braces in the row
   after it never split into rows
 - the "Hadamard product of a sum" identity was written with
-  `\circ`, which this engine reads as ordinary multiplication, so the
+  `\circ`, which the engine read as ordinary multiplication then, so the
   identity checked the distributive law and not Hadamard's; it now uses
   `\odot`, the element wise product
 - the derivative denominator silently dropped a Greek symbol, so

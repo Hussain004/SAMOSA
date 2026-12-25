@@ -46,6 +46,27 @@ const DATED: Array<{ date: string; version: string; title: string; quote: string
     quote:
       'A product over an index was summed: `\\prod_{i=1}^{n} x_i = \\sum_{i=1}^{n} x_i` came back as a checkmark.',
   },
+  {
+    date: '2026-12-25',
+    version: 'unreleased',
+    title: 'a function name read as a variable',
+    quote:
+      'A function name was read as a variable when its argument had no parentheses, so `\\log 6 = 3 \\log 2`, `\\exp[2x] = 2\\exp[x]` and `\\log|xy| = |x| \\log|y|` came back as checkmarks',
+  },
+  {
+    date: '2026-12-25',
+    version: 'unreleased',
+    title: 'the power and the index of a norm, dropped',
+    quote:
+      'The power and the index of a norm were dropped, so `\\|x\\|^3 = \\|x\\|` and `\\|x\\|_\\Sigma^2 = x^\\top x` held.',
+  },
+  {
+    date: '2026-12-25',
+    version: 'unreleased',
+    title: 'operators read as their neighbours',
+    quote:
+      '`5! = 5`, `|A| = A`, `A \\oslash B = A \\odot B` and `x \\ast y = xy` were checkmarks.',
+  },
 ];
 
 const flatChangelog = changelog.replace(/\s+/g, ' ');

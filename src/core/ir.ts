@@ -21,6 +21,8 @@ export type Op =
   | 'kron'
   /** \\times: the cross product of two vectors of size 3, a product otherwise */
   | 'cross'
+  /** \\cdot: the inner product of two vectors, a product otherwise */
+  | 'dot'
   | 'had'
   | 'inner'
   | 'norm2'

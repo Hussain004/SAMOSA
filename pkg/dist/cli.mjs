@@ -312,9 +312,6 @@ var DROP_COMMANDS = /* @__PURE__ */ new Set([
   "Bigl",
   "Bigr",
   "mathstrut",
-  "phantom",
-  "vphantom",
-  "hphantom",
   "medspace",
   "thinspace",
   "negthinspace",
@@ -397,6 +394,16 @@ function tokenize(src) {
           continue;
         }
         if (DROP_COMMANDS.has(name)) {
+          continue;
+        }
+        if (/^([vh]?phantom|label|tag)$/.test(name)) {
+          let j2 = i;
+          while (j2 < n && text[j2] !== "{") j2++;
+          for (let depth = 0; j2 < n; j2++) {
+            if (text[j2] === "{") depth++;
+            if (text[j2] === "}" && --depth === 0) break;
+          }
+          i = Math.min(j2 + 1, n);
           continue;
         }
         push("cmd", name, start, i);
@@ -908,6 +915,8 @@ var Parser = class _Parser {
   firstFactor = false;
   /** is the parser inside the arguments of a divergence? */
   inDivergence = false;
+  /** how many factors the last product had, so a quotient knows what it divides by */
+  factors = 1;
   /** stop a product at a bar, so a call can read a condition */
   stopAtBar = false;
   /** The tokens of a \partial numerator after the operator, so a caller can tell a bare operator from one with an operand. */
@@ -1157,7 +1166,14 @@ var Parser = class _Parser {
     while (this.kind() === "op" && this.cur.value === "/") {
       this.pos++;
       const right = this.parseProduct();
-      left = { k: "op", op: "div", args: [left, right], span: { from: left.span.from, to: right.span.to } };
+      const span = { from: left.span.from, to: right.span.to };
+      const several = this.factors > 1;
+      if (several && left.k === "num") {
+        left = { k: "raw", text: "a number, a slash and a product: write \\frac{1}{2} x or 1/(2x), so there is one way to read it", span };
+        continue;
+      }
+      left = { k: "op", op: "div", args: [left, right], span };
+      if (several) left.note = "a/bc is read as a/(bc), everything after the slash is the denominator";
     }
     return left;
   }
@@ -1165,29 +1181,50 @@ var Parser = class _Parser {
     this.firstFactor = true;
     let left = this.parseUnary();
     this.firstFactor = false;
+    let factors = 1;
     for (; ; ) {
       const t = this.cur;
       let op = null;
+      let note;
       if (t.type === "op" && t.value === "*") op = "mul";
-      else if (t.type === "cmd" && (t.value === "cdot" || t.value === "ast" || t.value === "circ")) op = "mul";
+      else if (t.type === "cmd" && t.value === "cdot") op = "dot";
       else if (t.type === "cmd" && t.value === "times") op = "cross";
       else if (t.type === "cmd" && t.value === "otimes") op = "kron";
       else if (t.type === "cmd" && t.value === "odot") op = "had";
-      else if (t.type === "cmd" && t.value === "oslash") op = "had";
-      else if (t.type === "op" && t.value === "\\") op = "mul";
+      else if (t.type === "cmd" && t.value === "circ") {
+        op = "had";
+        note = "\\circ is read as the element wise product";
+      } else if (t.type === "cmd" && (t.value === "oslash" || t.value === "ast")) {
+        this.pos++;
+        this.parseUnary();
+        left = { k: "raw", text: `\\${t.value} is not read`, span: { from: left.span.from, to: t.to } };
+        continue;
+      }
       if (op) {
         this.pos++;
-        const right = this.parseUnary();
+        let right = this.parseUnary();
+        while (op === "dot" && this.startsOperand() && !this.startsProductOperator()) {
+          const next = this.parseUnary();
+          right = { k: "op", op: "mul", args: [right, next], span: { from: right.span.from, to: next.span.to } };
+        }
         left = { k: "op", op, args: [left, right], span: { from: left.span.from, to: right.span.to } };
+        if (note) left.note = note;
+        factors++;
         continue;
       }
       if (this.startsOperand()) {
         const right = this.parseUnary();
         left = { k: "op", op: "mul", args: [left, right], span: { from: left.span.from, to: right.span.to } };
+        factors++;
         continue;
       }
+      this.factors = factors;
       return left;
     }
+  }
+  /** Is the current token an operator between two factors, like \\cdot? */
+  startsProductOperator() {
+    return this.cur.type === "cmd" && ["cdot", "times", "otimes", "odot", "circ", "oslash", "ast"].includes(this.cur.value);
   }
   /** Can the current token start an operand? */
   startsOperand() {
@@ -1297,7 +1334,14 @@ var Parser = class _Parser {
       }
       if (t.type === "op" && t.value === "!") {
         this.pos++;
-        node = { k: "op", op: "pow", args: [node, { k: "num", value: { n: 1, d: 1 }, span: { from: t.from, to: t.to } }], span: { from: node.span.from, to: t.to } };
+        const span = { from: node.span.from, to: t.to };
+        if (node.k === "num" && node.value.d === 1 && node.value.n >= 0 && node.value.n <= 18) {
+          let value = 1;
+          for (let i = 2; i <= node.value.n; i++) value *= i;
+          node = { k: "num", value: rat(value), span };
+        } else {
+          node = { k: "raw", text: "the factorial of an expression is not read", span };
+        }
         continue;
       }
       return node;
@@ -2317,17 +2361,30 @@ var Parser = class _Parser {
     }
     const rows = [];
     let row = [];
+    let blank = false;
+    let cellIsEmpty = true;
+    const endCell = () => {
+      if (cellIsEmpty) {
+        const at = { from: this.cur.from, to: this.cur.from };
+        row.push({ k: "num", value: rat(0), span: at });
+        blank = true;
+      }
+      cellIsEmpty = true;
+    };
     while (this.kind() !== "end" && this.kind() !== "eof") {
       if (this.kind() === "amp") {
+        endCell();
         this.pos++;
         continue;
       }
       if (this.kind() === "nl") {
+        endCell();
         this.pos++;
         rows.push(row);
         row = [];
         continue;
       }
+      cellIsEmpty = false;
       if (this.startsRelation()) {
         row.push(this.skipCell());
         continue;
@@ -2345,12 +2402,21 @@ var Parser = class _Parser {
       }
       break;
     }
-    if (row.length) rows.push(row);
+    if (row.length) {
+      endCell();
+      rows.push(row);
+    }
     const endTok = this.kind() === "end" ? this.cur : null;
     if (endTok) this.pos++;
     const span = { from: t.from, to: endTok ? endTok.to : t.to };
-    void env;
-    return { k: "block", rows, span };
+    if (rows.some((r) => r.length !== rows[0].length)) {
+      return { k: "raw", text: "the rows of this matrix have different lengths", span };
+    }
+    const block2 = { k: "block", rows, span };
+    if (blank) block2.note = "an empty cell of a matrix is read as zero";
+    if (env === "vmatrix") return { k: "op", op: "det", args: [block2], span };
+    if (env === "Vmatrix") return { k: "raw", text: "the Vmatrix environment is not read", span };
+    return block2;
   }
   /** Does the current token begin a relation or a condition? */
   startsRelation() {
@@ -2396,29 +2462,32 @@ var Parser = class _Parser {
     const inner2 = this.parseInside(open, closeIndex);
     const close = this.tokens[closeIndex];
     this.pos = closeIndex + 1;
-    let kind = "2";
-    let squared = false;
-    let scriptEnd = close.to;
+    let kind = "";
+    let spanEnd = close.to;
     if (this.kind() === "sub") {
       this.pos++;
       const sub2 = this.readSubscript();
-      kind = sub2.text;
-      scriptEnd = sub2.span.to;
+      kind = sub2.text.replace(/^\\/, "");
+      spanEnd = sub2.span.to;
     }
-    if (this.kind() === "sup") {
+    const span = { from: open.from, to: spanEnd };
+    const frobenius = kind === "F" || kind === "f";
+    if (kind === "1") return { k: "call", fn: "norm1", args: [inner2], span };
+    if (kind === "infty") return { k: "call", fn: "normInf", args: [inner2], span };
+    if (kind !== "" && kind !== "2" && !frobenius) return { k: "raw", text: `the norm \\|.\\|_${kind} is not read`, span };
+    const sup = this.kind() === "sup" ? this.tokens[this.pos + 1] : void 0;
+    const from = this.pos;
+    if (sup) {
       this.pos++;
-      const sup = this.readSuperscript();
-      squared = sup.text === "2";
-      scriptEnd = sup.span.to;
+      const { text, span: supSpan } = this.readSuperscript();
+      if (/^\d+$/.test(text) && Number(text) > 0 && Number(text) % 2 === 0) {
+        const whole = { from: open.from, to: supSpan.to };
+        const square = { k: "op", op: frobenius ? "frob" : "norm2", args: [inner2], span: whole };
+        return text === "2" ? square : makePower(square, rat(Number(text) / 2), supSpan, whole);
+      }
+      this.pos = from;
     }
-    const span = { from: open.from, to: scriptEnd };
-    if (squared) {
-      if (kind === "F" || kind === "f") return { k: "op", op: "frob", args: [inner2], span };
-      return { k: "op", op: "norm2", args: [inner2], span };
-    }
-    if (kind === "F" || kind === "f") return { k: "op", op: "normF", args: [inner2], span };
-    if (kind === "2" || kind === "") return { k: "op", op: "norm", args: [inner2], span };
-    return { k: "raw", text: `the unsquared norm \\|${kind}\\|`, span: { from: open.from, to: scriptEnd } };
+    return { k: "op", op: frobenius ? "normF" : "norm", args: [inner2], span };
   }
   parseBars() {
     const open = this.cur;
@@ -3780,6 +3849,9 @@ function presetDecls(id) {
 // src/core/types.ts
 var ZERO_DEG = { n: 0, d: 0 };
 var LEAF_DEG = { n: 1, d: 0 };
+function sizeNames(size) {
+  return size.match(/[^+*()]+/g)?.filter((part) => !/^\d+$/.test(part)) ?? [];
+}
 var Dims = class {
   parent = /* @__PURE__ */ new Map();
   rank = /* @__PURE__ */ new Map();
@@ -3800,6 +3872,12 @@ var Dims = class {
     const ra = this.find(a);
     const rb = this.find(b);
     if (ra === rb) return;
+    for (const [built, fresh] of [[ra, rb], [rb, ra]]) {
+      if (/[+*]/.test(built) && /^#\d/.test(fresh) && !this.mentions(built, fresh)) {
+        this.parent.set(fresh, built);
+        return;
+      }
+    }
     const rankA = this.rank.get(ra) ?? 0;
     const rankB = this.rank.get(rb) ?? 0;
     if (rankA < rankB) this.parent.set(ra, rb);
@@ -3808,6 +3886,13 @@ var Dims = class {
       this.parent.set(rb, ra);
       this.rank.set(ra, rankA + 1);
     }
+  }
+  /** Is this built size made from that root, directly or through another? */
+  mentions(built, root) {
+    return sizeNames(built).some((name) => {
+      const r = this.find(name);
+      return r === root || r === built || /[+*]/.test(r) && this.mentions(r, root);
+    });
   }
   /** The dimension variables in a stable order. */
   all() {
@@ -3955,7 +4040,7 @@ function inferType(ctx, node) {
         let h = null;
         for (const cell of row) {
           const t = types.get(cell);
-          if (!t) continue;
+          if (!t || isZeroCell(cell)) continue;
           h = h === null ? rowsOf(t) : unifyDim(ctx, h, rowsOf(t), "a block row", node.span) ?? h;
         }
         heights.push(h ?? 1);
@@ -3965,7 +4050,7 @@ function inferType(ctx, node) {
         let w = null;
         for (const row of node.rows) {
           const t = types.get(row[j]);
-          if (!t) continue;
+          if (!t || isZeroCell(row[j])) continue;
           w = w === null ? colsOf(t) : unifyDim(ctx, w, colsOf(t), "a block column", node.span) ?? w;
         }
         widths.push(w ?? 1);
@@ -3996,6 +4081,9 @@ function inferType(ctx, node) {
     case "raw":
       return { t: "poly" };
   }
+}
+function isZeroCell(cell) {
+  return cell.k === "num" && cell.value.n === 0;
 }
 function symbolType(ctx, name, span) {
   const existing = ctx.symbols.get(name);
@@ -4275,6 +4363,15 @@ function opType(ctx, node) {
       node.op = "mul";
       return productType(ctx, a, b, node.span);
     }
+    case "dot": {
+      const a = args[0];
+      const b = args[1];
+      const vectors = isMatrix(a) && isMatrix(b) && a.c === 1 && b.c === 1 && a.r !== 1 && b.r !== 1;
+      node.op = vectors ? "inner" : "mul";
+      if (!vectors) return productType(ctx, a, b, node.span);
+      unifyDim(ctx, a.r, b.r, "in an inner product", node.span);
+      return { t: "scalar" };
+    }
     case "mul":
       return productType(ctx, args[0], args[1], node.span);
     case "div": {
@@ -4320,12 +4417,32 @@ function opType(ctx, node) {
     }
     case "tr":
     case "det":
-    case "norm2":
     case "frob":
-    case "norm":
     case "normF":
-    case "abs":
       return { t: "scalar" };
+    case "norm2":
+    case "norm": {
+      if (isWideMatrix(args[0])) {
+        addNote(ctx, "the norm of a matrix is read as the spectral norm; write \\|A\\|_F for the Frobenius norm", node.span);
+        if (node.op === "norm2") {
+          const norm = { k: "op", op: "norm", args: node.args, span: node.span };
+          const two = { k: "num", value: { n: 2, d: 1 }, span: node.span };
+          Object.assign(node, { op: "pow", args: [norm, two] });
+        }
+      }
+      return { t: "scalar" };
+    }
+    case "abs": {
+      const a = args[0];
+      if (isMatrix(a) && isWideMatrix(a)) {
+        addNote(ctx, "the bars around a matrix are read as its determinant", node.span);
+        unifyDim(ctx, a.r, a.c, "in a determinant", node.span);
+        node.op = "det";
+      } else if (isMatrix(a) && !(a.r === 1 && a.c === 1)) {
+        ctx.errors.push({ message: "the bars around a vector are not read; write \\|x\\| for its norm", span: node.span, kind: "unknown-function" });
+      }
+      return { t: "scalar" };
+    }
     case "adj": {
       const a = args[0];
       if (isMatrix(a)) {
@@ -4374,17 +4491,22 @@ function opType(ctx, node) {
     }
   }
 }
+function isWideMatrix(t) {
+  return isMatrix(t) && t.r !== 1 && t.c !== 1;
+}
+function builtDim(parts, sign2) {
+  const names = parts.map(dimName).map((n) => sign2 === "*" && n.includes("+") ? `(${n})` : n);
+  return { v: names.sort().join(sign2) };
+}
 function mulDim(a, b) {
   if (typeof a === "number" && typeof b === "number") return a * b;
-  if (typeof a === "number") return { v: `${a}*${dimName(b)}` };
-  if (typeof b === "number") return { v: `${dimName(a)}*${b}` };
-  return { v: `${dimName(a)}*${dimName(b)}` };
+  if (a === 1) return b;
+  if (b === 1) return a;
+  return builtDim([a, b], "*");
 }
 function addDim(a, b) {
   if (typeof a === "number" && typeof b === "number") return a + b;
-  if (typeof a === "number") return { v: `${a}+${dimName(b)}` };
-  if (typeof b === "number") return { v: `${dimName(a)}+${b}` };
-  return { v: `${dimName(a)}+${dimName(b)}` };
+  return builtDim([a, b], "+");
 }
 function productType(ctx, a, b, span) {
   if (a.t === "poly" || b.t === "poly") return { t: "poly" };
@@ -4406,6 +4528,8 @@ function callType(ctx, fn, args, span) {
     case "trace":
     case "norm":
     case "logdet":
+    case "norm1":
+    case "normInf":
       return { t: "scalar" };
     case "var": {
       const a = types[0];
@@ -4528,6 +4652,7 @@ function degreeOf(ctx, node, sizes, defs) {
         case "neg":
           return args[0];
         case "mul":
+        case "dot":
         case "cross":
         case "kron":
         case "had":
@@ -4662,7 +4787,40 @@ function dimSize(ctx, d, sizes) {
   if (pinned !== void 0) return pinned;
   const fixed = fixedSize(ctx, root);
   if (fixed !== void 0) return fixed;
-  return sizes.get(root) ?? 3;
+  const size = sizes.get(root);
+  if (size !== void 0) return size;
+  if (/[+*]/.test(root)) {
+    return builtSize(root, (name) => ctx.dims.find(name) === root ? 3 : dimSize(ctx, { v: name }, sizes));
+  }
+  return 3;
+}
+function builtSize(text, valueOf) {
+  const parts = text.match(/[^+*()]+|[+*()]/g) ?? [];
+  let at = 0;
+  const factor = () => {
+    const t = parts[at++] ?? "1";
+    if (t !== "(") return /^\d+$/.test(t) ? Number(t) : valueOf(t);
+    const inside = sum2();
+    at++;
+    return inside;
+  };
+  const product = () => {
+    let acc = factor();
+    while (parts[at] === "*") {
+      at++;
+      acc *= factor();
+    }
+    return acc;
+  };
+  const sum2 = () => {
+    let acc = product();
+    while (parts[at] === "+") {
+      at++;
+      acc += product();
+    }
+    return acc;
+  };
+  return sum2();
 }
 function matrixSize(ctx, node, sizes) {
   if (node.k === "sym") {
@@ -5034,7 +5192,10 @@ function collectDimVarsFor(ctx, lhs, rhs, defs) {
     if (info.ty.t === "mat") {
       for (const d of [info.ty.r, info.ty.c]) {
         if (typeof d !== "number" && ctx.pinned[ctx.dims.find(d.v)] === void 0 && fixedSize(ctx, ctx.dims.find(d.v)) === void 0) {
-          roots.add(ctx.dims.find(d.v));
+          for (const part of sizeNames(ctx.dims.find(d.v))) {
+            const root = ctx.dims.find(part);
+            if (ctx.pinned[root] === void 0 && fixedSize(ctx, root) === void 0) roots.add(root);
+          }
         }
       }
       continue;
@@ -5123,6 +5284,7 @@ function degreeInVar(node, name) {
         case "neg":
           return degreeInVar(node.args[0], name);
         case "mul":
+        case "dot":
         case "cross":
         case "kron":
         case "had":
@@ -5444,7 +5606,7 @@ function defNameOf(lhs, ctx) {
   if (lhs.k === "call") {
     const decl = ctx.decls.get(lhs.fn);
     if (decl && decl.kind === "function") return lhs.fn;
-    if (DEFAULT_FUNCTIONS.has(lhs.fn)) return void 0;
+    if (DEFAULT_FUNCTIONS.has(lhs.fn) || /^(normal|uniform)Density$|^norm(1|Inf)$/.test(lhs.fn)) return void 0;
     return lhs.fn;
   }
   return void 0;
@@ -6661,9 +6823,10 @@ function evalNode(f, node, env) {
     case "cond":
       throw new EvalError("a case condition is not a value");
     case "block": {
-      const rows = node.rows.map((row) => row.map((cell) => evalNode(f, cell, env)));
-      const mats = rows.map((row) => row.map((cell) => cellMatrix(cell)));
-      return { k: "m", m: block(mats) };
+      const mats = node.rows.map((row) => row.map((cell) => isZeroCell(cell) ? null : cellMatrix(evalNode(f, cell, env))));
+      const height = (i) => mats[i].find((m) => m)?.r ?? 1;
+      const width = (j) => mats.map((row) => row[j]).find((m) => m)?.c ?? 1;
+      return { k: "m", m: block(mats.map((row, i) => row.map((m, j) => m ?? zeros(height(i), width(j), f.zero)))) };
     }
     case "raw":
       throw new EvalError(`unsupported construct: ${node.text}`);
@@ -6847,6 +7010,8 @@ function evalOp(f, op, args, _env) {
       }
       return { k: "m", m: cofactors };
     }
+    case "dot":
+      return evalOp(f, args.every((a) => isMatrixVal(a) && a.m.c === 1 && a.m.r > 1) ? "inner" : "mul", args, _env);
     case "cross": {
       const a = args[0];
       const b = args[1];
@@ -6883,7 +7048,9 @@ function evalOp(f, op, args, _env) {
     case "abs": {
       const a = args[0];
       if (isScalarVal(a)) return scalar(f.abs(a.v));
-      return { k: "m", m: requireMatrix(a, "an absolute value") };
+      const one = scalarOf(a);
+      if (one === null) throw new EvalError("the bars around a matrix are its determinant, not an absolute value");
+      return scalar(f.abs(one));
     }
     case "sqrtm": {
       const a = args[0];
@@ -6951,20 +7118,24 @@ function evalCall(f, fn, args, env) {
       const m = requireMatrix(a0, "a log determinant");
       return scalar(f.log(matDet(f, m)));
     }
+    case "norm1":
+    case "normInf": {
+      const m = cellMatrix(a0);
+      if (m.r > 1 && m.c > 1) throw new EvalError("this norm is not read for a matrix, only for a vector");
+      return scalar(
+        m.d.map((x) => f.abs(x)).reduce((acc, x) => fn === "norm1" ? f.add(acc, x) : f.cmp(x, acc) > 0 ? x : acc, f.zero)
+      );
+    }
     case "normalDensity": {
-      const x = requireMatrix(args[0], "a density");
-      const mu = requireMatrix(args[1], "a density");
-      const sigma = requireMatrix(args[2], "a density");
+      if (args.length !== 3) throw new EvalError("a Gaussian density is not read without its point, its mean and its covariance");
+      const [x, mu, sigma] = args.map((a) => cellMatrix(a));
       const diff = matSub(f, x, mu);
-      const inv = matInv(f, sigma);
-      const quad = inner(f, diff, matMul(f, inv, diff));
-      const n = x.c;
-      const logNorm = f.mul(f.fromRational(-1, 2), f.log(matDet(f, sigma)));
-      const logTwoPi = f.mul(f.fromRational(-1, 2), f.mul(f.fromRational(n, 1), f.log(f.mul(f.fromRational(2, 1), f.log(f.exp(f.one))))));
-      return scalar(f.exp(f.add(f.add(logNorm, logTwoPi), f.mul(f.fromRational(-1, 2), quad))));
+      const quad = inner(f, diff, matMul(f, matInv(f, sigma), diff));
+      const logDet = f.add(f.log(matDet(f, sigma)), f.mul(f.fromRational(x.r, 1), f.log(f.mul(f.fromRational(2, 1), f.pi))));
+      return scalar(f.exp(f.mul(f.fromRational(-1, 2), f.add(logDet, quad))));
     }
     case "uniformDensity":
-      return scalar(f.one);
+      throw new EvalError("the uniform density is not read");
     default: {
       const body = env.defs.get(fn);
       if (body) {
@@ -12442,7 +12613,7 @@ function renderNode(node) {
     case "op":
       return renderOp(node);
     case "call":
-      return `${node.fn}\\left(${node.args.map(renderNode).join(", ")}\\right)`;
+      return renderCall(node.fn, node.args.map(renderNode));
     case "deriv": {
       const wrt = node.wrt.map((w) => `\\partial ${renderNode(w)}`).join(" ");
       return `\\frac{\\partial${node.order === 2 ? "^2" : ""} ${renderNode(node.f)}}{${wrt}}`;
@@ -12472,6 +12643,14 @@ function renderNode(node) {
     default:
       return "";
   }
+}
+var COMMANDS = /* @__PURE__ */ new Set(["det", "exp", "log", "ln", "sin", "cos", "tan", "tanh", "sinh", "cosh", "min", "max"]);
+function renderCall(fn, args) {
+  if (fn === "sqrt") return `\\sqrt{${args[0]}}`;
+  if (fn === "norm1") return `\\left\\|${args[0]}\\right\\|_1`;
+  if (fn === "normInf") return `\\left\\|${args[0]}\\right\\|_{\\infty}`;
+  const name = fn === "sigmoid" ? "\\sigma" : fn === "normalDensity" ? "\\mathcal{N}" : fn === "uniformDensity" ? "\\mathcal{U}" : COMMANDS.has(fn) ? `\\${fn}` : fn.length === 1 || fn.startsWith("\\") ? fn : `\\operatorname{${fn}}`;
+  return `${name}\\left(${args.join(", ")}\\right)`;
 }
 function renderNodeCond(node) {
   if (node.k !== "cond") return renderNode(node);
@@ -12549,6 +12728,8 @@ function renderOp(node) {
       return `${a[0]} \\otimes ${a[1]}`;
     case "cross":
       return `${operand(node.args[0])} \\times ${operand(node.args[1])}`;
+    case "dot":
+      return `${operand(node.args[0])} \\cdot ${operand(node.args[1])}`;
     case "had":
       return `${a[0]} \\odot ${a[1]}`;
     case "inner":
@@ -12579,13 +12760,13 @@ function operand(node) {
   if (node.k === "op" && (node.op === "add" || node.op === "sub" || node.op === "neg")) {
     return `\\left(${text}\\right)`;
   }
-  if (node.k === "op" && node.op === "mul") return `{${text}}`;
+  if (node.k === "op" && (node.op === "mul" || node.op === "dot")) return `{${text}}`;
   return text;
 }
 function base(node) {
   if (!node) return "";
   const text = renderNode(node);
-  if (node.k === "op" && ["add", "sub", "neg", "mul", "cross", "kron", "had"].includes(node.op)) {
+  if (node.k === "op" && ["add", "sub", "neg", "mul", "dot", "cross", "kron", "had"].includes(node.op)) {
     return `\\left(${text}\\right)`;
   }
   return `{${text}}`;
@@ -13457,6 +13638,9 @@ function priority(fix) {
       return 4;
   }
 }
+function isProduct(node) {
+  return node.k === "op" && (node.op === "mul" || node.op === "dot");
+}
 var MUTATIONS = [
   {
     id: "T1",
@@ -13464,7 +13648,7 @@ var MUTATIONS = [
     apply: (node) => {
       if (node.k !== "op" || node.op !== "T") return null;
       const arg = node.args[0];
-      if (arg.k !== "op" || arg.op !== "mul") return null;
+      if (!isProduct(arg)) return null;
       return { ...node, args: [{ ...arg, args: [arg.args[1], arg.args[0]] }] };
     }
   },
@@ -13474,7 +13658,7 @@ var MUTATIONS = [
     apply: (node) => {
       if (node.k !== "op" || node.op !== "inv") return null;
       const arg = node.args[0];
-      if (arg.k !== "op" || arg.op !== "mul") return null;
+      if (!isProduct(arg)) return null;
       return {
         ...node,
         args: [
@@ -13510,7 +13694,7 @@ var MUTATIONS = [
     title: "an inverse where there should be none, or the other way round",
     apply: (node) => {
       if (node.k === "op" && node.op === "inv") return node.args[0];
-      if (node.k === "op" && (node.op === "mul" || node.op === "add" || node.op === "sub")) {
+      if (node.k === "op" && (node.op === "mul" || node.op === "dot" || node.op === "add" || node.op === "sub")) {
         for (const arg of node.args) {
           if (arg.k === "op" && arg.op === "inv" && !isInvertedTwice(arg)) {
             return { ...node, args: node.args.map((a) => a === arg ? a.args[0] : a) };
@@ -13534,7 +13718,7 @@ var MUTATIONS = [
     id: "A2",
     title: "a factor of two",
     apply: (node) => {
-      if (node.k !== "op" || node.op !== "mul") return null;
+      if (!isProduct(node)) return null;
       const a = node.args[0];
       const b = node.args[1];
       if (a.k === "num" && a.value.n === 2) return { ...node, args: [a, b] };
@@ -13555,7 +13739,7 @@ var MUTATIONS = [
     id: "C1",
     title: "two factors are swapped",
     apply: (node) => {
-      if (node.k !== "op" || node.op !== "mul") return null;
+      if (!isProduct(node)) return null;
       return { ...node, args: [node.args[1], node.args[0]] };
     }
   },
@@ -13596,7 +13780,7 @@ var MUTATIONS = [
     id: "G1",
     title: "the gradient of a quadratic form assumes symmetry",
     apply: (node) => {
-      if (node.k !== "op" || node.op !== "mul") return null;
+      if (!isProduct(node)) return null;
       return null;
     }
   }

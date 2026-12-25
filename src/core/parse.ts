@@ -369,6 +369,8 @@ export class Parser {
   private firstFactor = false;
   /** is the parser inside the arguments of a divergence? */
   private inDivergence = false;
+  /** how many factors the last product had, so a quotient knows what it divides by */
+  private factors = 1;
   /** stop a product at a bar, so a call can read a condition */
   private stopAtBar = false;
 
@@ -648,7 +650,16 @@ export class Parser {
     while (this.kind() === 'op' && this.cur.value === '/') {
       this.pos++;
       const right = this.parseProduct();
-      left = { k: 'op', op: 'div', args: [left, right], span: { from: left.span.from, to: right.span.to } };
+      const span = { from: left.span.from, to: right.span.to };
+      const several = this.factors > 1;
+      // half the papers mean (1/2) x by `1/2 x` and the other half 1/(2x), as
+      // in `1/2\pi`: a guess either way is a false verdict for somebody
+      if (several && left.k === 'num') {
+        left = { k: 'raw', text: 'a number, a slash and a product: write \\frac{1}{2} x or 1/(2x), so there is one way to read it', span };
+        continue;
+      }
+      left = { k: 'op', op: 'div', args: [left, right], span };
+      if (several) left.note = 'a/bc is read as a/(bc), everything after the slash is the denominator';
     }
     return left;
   }
@@ -658,23 +669,42 @@ export class Parser {
     this.firstFactor = true;
     let left = this.parseUnary();
     this.firstFactor = false;
+    let factors = 1;
     for (;;) {
       const t = this.cur;
       let op: Op | null = null;
+      let note: string | undefined;
       if (t.type === 'op' && t.value === '*') op = 'mul';
-      else if (t.type === 'cmd' && (t.value === 'cdot' || t.value === 'ast' || t.value === 'circ')) op = 'mul';
-      // a times between two vectors is the cross product, and a product
-      // anywhere else; the types decide which
+      // a dot or a times between two vectors is the inner or the cross
+      // product, and a product anywhere else; the types decide which
+      else if (t.type === 'cmd' && t.value === 'cdot') op = 'dot';
       else if (t.type === 'cmd' && t.value === 'times') op = 'cross';
       else if (t.type === 'cmd' && t.value === 'otimes') op = 'kron';
       else if (t.type === 'cmd' && t.value === 'odot') op = 'had';
-      else if (t.type === 'cmd' && t.value === 'oslash') op = 'had';
-      else if (t.type === 'op' && t.value === '\\') op = 'mul';
+      else if (t.type === 'cmd' && t.value === 'circ') {
+        op = 'had';
+        note = '\\circ is read as the element wise product';
+      } else if (t.type === 'cmd' && (t.value === 'oslash' || t.value === 'ast')) {
+        // an element wise quotient and a convolution, which the engine has
+        // no operation for: read as a product, false rows held
+        this.pos++;
+        this.parseUnary();
+        left = { k: 'raw', text: `\\${t.value} is not read`, span: { from: left.span.from, to: t.to } };
+        continue;
+      }
 
       if (op) {
         this.pos++;
-        const right = this.parseUnary();
+        let right = this.parseUnary();
+        // `x \cdot A y` is x dotted with A y, so the factors after a dot
+        // belong together
+        while (op === 'dot' && this.startsOperand() && !this.startsProductOperator()) {
+          const next = this.parseUnary();
+          right = { k: 'op', op: 'mul', args: [right, next], span: { from: right.span.from, to: next.span.to } };
+        }
         left = { k: 'op', op, args: [left, right], span: { from: left.span.from, to: right.span.to } };
+        if (note) left.note = note;
+        factors++;
         continue;
       }
 
@@ -682,10 +712,17 @@ export class Parser {
       if (this.startsOperand()) {
         const right = this.parseUnary();
         left = { k: 'op', op: 'mul', args: [left, right], span: { from: left.span.from, to: right.span.to } };
+        factors++;
         continue;
       }
+      this.factors = factors;
       return left;
     }
+  }
+
+  /** Is the current token an operator between two factors, like \\cdot? */
+  private startsProductOperator(): boolean {
+    return this.cur.type === 'cmd' && ['cdot', 'times', 'otimes', 'odot', 'circ', 'oslash', 'ast'].includes(this.cur.value);
   }
 
   /** Can the current token start an operand? */
@@ -813,7 +850,15 @@ export class Parser {
       }
       if (t.type === 'op' && t.value === '!') {
         this.pos++;
-        node = { k: 'op', op: 'pow', args: [node, { k: 'num' as const, value: { n: 1, d: 1 }, span: { from: t.from, to: t.to } }], span: { from: node.span.from, to: t.to } };
+        const span = { from: node.span.from, to: t.to };
+        // the factorial of a number is a number; 18! is the last exact one
+        if (node.k === 'num' && node.value.d === 1 && node.value.n >= 0 && node.value.n <= 18) {
+          let value = 1;
+          for (let i = 2; i <= node.value.n; i++) value *= i;
+          node = { k: 'num', value: rat(value), span };
+        } else {
+          node = { k: 'raw', text: 'the factorial of an expression is not read', span };
+        }
         continue;
       }
       return node;
@@ -1999,17 +2044,32 @@ export class Parser {
     }
     const rows: Node[][] = [];
     let row: Node[] = [];
+    let blank = false;
+    // a cell with nothing in it is a zero, the way a diagonal matrix is
+    // written; dropped, the row was read as a shorter one
+    let cellIsEmpty = true;
+    const endCell = (): void => {
+      if (cellIsEmpty) {
+        const at = { from: this.cur.from, to: this.cur.from };
+        row.push({ k: 'num', value: rat(0), span: at });
+        blank = true;
+      }
+      cellIsEmpty = true;
+    };
     while (this.kind() !== 'end' && this.kind() !== 'eof') {
       if (this.kind() === 'amp') {
+        endCell();
         this.pos++;
         continue;
       }
       if (this.kind() === 'nl') {
+        endCell();
         this.pos++;
         rows.push(row);
         row = [];
         continue;
       }
+      cellIsEmpty = false;
       // A cases cell is often a condition, `x > 0` or `x \leq 0`, and not
       // an expression of its own. The whole cell is named and left
       // unchecked, so the environment still parses.
@@ -2032,12 +2092,23 @@ export class Parser {
       // unexpected token, stop to avoid an infinite loop
       break;
     }
-    if (row.length) rows.push(row);
+    // a row break after the last row starts no new one
+    if (row.length) {
+      endCell();
+      rows.push(row);
+    }
     const endTok = this.kind() === 'end' ? this.cur : null;
     if (endTok) this.pos++;
     const span = { from: t.from, to: endTok ? endTok.to : t.to };
-    void env;
-    return { k: 'block', rows, span };
+    if (rows.some((r) => r.length !== rows[0].length)) {
+      return { k: 'raw', text: 'the rows of this matrix have different lengths', span };
+    }
+    const block: Node = { k: 'block', rows, span };
+    if (blank) block.note = 'an empty cell of a matrix is read as zero';
+    // the bars of a vmatrix are a determinant, and of a Vmatrix a norm
+    if (env === 'vmatrix') return { k: 'op', op: 'det', args: [block], span };
+    if (env === 'Vmatrix') return { k: 'raw', text: 'the Vmatrix environment is not read', span };
+    return block;
   }
 
   /** Does the current token begin a relation or a condition? */
@@ -2086,30 +2157,38 @@ export class Parser {
     const inner = this.parseInside(open, closeIndex);
     const close = this.tokens[closeIndex];
     this.pos = closeIndex + 1;
-    let kind = '2';
-    let squared = false;
-    let scriptEnd = close.to;
+    let kind = '';
+    let spanEnd = close.to;
     if (this.kind() === 'sub') {
       this.pos++;
       const sub = this.readSubscript();
-      kind = sub.text;
-      scriptEnd = sub.span.to;
+      kind = sub.text.replace(/^\\/, '');
+      spanEnd = sub.span.to;
     }
-    if (this.kind() === 'sup') {
+    const span = { from: open.from, to: spanEnd };
+    const frobenius = kind === 'F' || kind === 'f';
+    // the one norm and the infinity norm of a vector, over the reals
+    if (kind === '1') return { k: 'call', fn: 'norm1', args: [inner], span };
+    if (kind === 'infty') return { k: 'call', fn: 'normInf', args: [inner], span };
+    // any other index, \|x\|_p or \|x\|_\Sigma, is a different norm: reading
+    // it as the Euclidean one certified \|x\|_\Sigma^2 = x^\top x
+    if (kind !== '' && kind !== '2' && !frobenius) return { k: 'raw', text: `the norm \\|.\\|_${kind} is not read`, span };
+    // An even power is a polynomial, so it is exact: \|x\|^4 is (x'x)^2. Any
+    // other superscript is left where it is and applies to the norm. It used
+    // to be dropped, and \|x\|^3 = \|x\| held.
+    const sup = this.kind() === 'sup' ? this.tokens[this.pos + 1] : undefined;
+    const from = this.pos;
+    if (sup) {
       this.pos++;
-      const sup = this.readSuperscript();
-      squared = sup.text === '2';
-      scriptEnd = sup.span.to;
+      const { text, span: supSpan } = this.readSuperscript();
+      if (/^\d+$/.test(text) && Number(text) > 0 && Number(text) % 2 === 0) {
+        const whole = { from: open.from, to: supSpan.to };
+        const square: Node = { k: 'op', op: frobenius ? 'frob' : 'norm2', args: [inner], span: whole };
+        return text === '2' ? square : makePower(square, rat(Number(text) / 2), supSpan, whole);
+      }
+      this.pos = from;
     }
-    const span = { from: open.from, to: scriptEnd };
-    if (squared) {
-      if (kind === 'F' || kind === 'f') return { k: 'op', op: 'frob', args: [inner], span };
-      return { k: 'op', op: 'norm2', args: [inner], span };
-    }
-    // the unsquared norms: checked over the reals only, at 50 digits
-    if (kind === 'F' || kind === 'f') return { k: 'op', op: 'normF', args: [inner], span };
-    if (kind === '2' || kind === '') return { k: 'op', op: 'norm', args: [inner], span };
-    return { k: 'raw', text: `the unsquared norm \\|${kind}\\|`, span: { from: open.from, to: scriptEnd } };
+    return { k: 'op', op: frobenius ? 'normF' : 'norm', args: [inner], span };
   }
 
   private parseBars(): Node {

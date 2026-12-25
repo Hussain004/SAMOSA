@@ -71,9 +71,6 @@ const DROP_COMMANDS = new Set([
   'Bigl',
   'Bigr',
   'mathstrut',
-  'phantom',
-  'vphantom',
-  'hphantom',
   'medspace',
   'thinspace',
   'negthinspace',
@@ -176,6 +173,18 @@ export function tokenize(src: string): Token[] {
           continue;
         }
         if (DROP_COMMANDS.has(name)) {
+          continue;
+        }
+        // a phantom prints nothing, so what is in it is not a factor, and
+        // neither is a label or an equation number
+        if (/^([vh]?phantom|label|tag)$/.test(name)) {
+          let j = i;
+          while (j < n && text[j] !== '{') j++;
+          for (let depth = 0; j < n; j++) {
+            if (text[j] === '{') depth++;
+            if (text[j] === '}' && --depth === 0) break;
+          }
+          i = Math.min(j + 1, n);
           continue;
         }
         push('cmd', name, start, i);

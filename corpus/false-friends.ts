@@ -72,4 +72,9 @@ export const FALSE_FRIENDS: Array<FalseFriend> = [
   { name: 'the exponential is not linear in its argument', src: String.raw`\exp[2 x] = 2 \exp[x]`, decls: 'x: scalar', caught: true },
   { name: 'the determinant does not pull a scalar out once', src: String.raw`\det[2 A] = 2 \det[A]`, decls: 'A: n×n', caught: true },
   { name: 'the log of a product is not a product with the log', src: String.raw`\log|x y| = |x| \log|y|`, decls: 'x, y: scalar', caught: true },
+  { name: 'the squared spectral norm is not the squared Frobenius norm', src: String.raw`\|A\|_2^2 = \|A\|_F^2`, decls: 'A: m×n', caught: true },
+  { name: 'a norm with an index is not the Euclidean one', src: String.raw`\|x\|_1^2 = x^\top x`, decls: 'x: n', caught: true },
+  { name: 'the determinant of a scaled matrix, in bars', src: String.raw`|2 A| = 2 |A|`, decls: 'A: n×n', caught: true },
+  { name: 'the Hadamard product written as a circle is not the matrix product', src: String.raw`A \circ B = A B`, decls: 'A, B: n×n', caught: true },
+  { name: 'the off diagonal block of a triangular inverse has a sign', src: String.raw`\begin{pmatrix} A & B \\ 0 & D \end{pmatrix}^{-1} = \begin{pmatrix} A^{-1} & A^{-1} B D^{-1} \\ 0 & D^{-1} \end{pmatrix}`, decls: 'A: n×n; D: m×m; B: n×m', caught: true },
 ];

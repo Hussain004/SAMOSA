@@ -1,5 +1,5 @@
 import type { Node } from './ir.ts';
-import { fixedSize, type TypeContext } from './types.ts';
+import { fixedSize, sizeNames, type TypeContext } from './types.ts';
 
 /**
  * The dimension variables a step uses.
@@ -63,7 +63,11 @@ export function collectDimVarsFor(
           ctx.pinned[ctx.dims.find(d.v)] === undefined &&
           fixedSize(ctx, ctx.dims.find(d.v)) === undefined
         ) {
-          roots.add(ctx.dims.find(d.v));
+          // the size n+m of a block matrix is not a size of its own
+          for (const part of sizeNames(ctx.dims.find(d.v))) {
+            const root = ctx.dims.find(part);
+            if (ctx.pinned[root] === undefined && fixedSize(ctx, root) === undefined) roots.add(root);
+          }
         }
       }
       continue;

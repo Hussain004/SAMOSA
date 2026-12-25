@@ -22,7 +22,7 @@ export function renderNode(node: Node): string {
     case 'op':
       return renderOp(node);
     case 'call':
-      return `${node.fn}\\left(${node.args.map(renderNode).join(', ')}\\right)`;
+      return renderCall(node.fn, node.args.map(renderNode));
     case 'deriv': {
       const wrt = node.wrt.map((w) => `\\partial ${renderNode(w)}`).join(' ');
       return `\\frac{\\partial${node.order === 2 ? '^2' : ''} ${renderNode(node.f)}}{${wrt}}`;
@@ -56,6 +56,23 @@ export function renderNode(node: Node): string {
     default:
       return '';
   }
+}
+
+/** The functions LaTeX has a command for; the others are set upright by name. */
+const COMMANDS = new Set(['det', 'exp', 'log', 'ln', 'sin', 'cos', 'tan', 'tanh', 'sinh', 'cosh', 'min', 'max']);
+
+function renderCall(fn: string, args: string[]): string {
+  if (fn === 'sqrt') return `\\sqrt{${args[0]}}`;
+  if (fn === 'norm1') return `\\left\\|${args[0]}\\right\\|_1`;
+  if (fn === 'normInf') return `\\left\\|${args[0]}\\right\\|_{\\infty}`;
+  const name =
+    fn === 'sigmoid' ? '\\sigma'
+    : fn === 'normalDensity' ? '\\mathcal{N}'
+    : fn === 'uniformDensity' ? '\\mathcal{U}'
+    : COMMANDS.has(fn) ? `\\${fn}`
+    : fn.length === 1 || fn.startsWith('\\') ? fn
+    : `\\operatorname{${fn}}`;
+  return `${name}\\left(${args.join(', ')}\\right)`;
 }
 
 /** The condition of a case, as \le, \ge or friends. */
@@ -140,6 +157,8 @@ function renderOp(node: Extract<Node, { k: 'op' }>): string {
       return `${a[0]} \\otimes ${a[1]}`;
     case 'cross':
       return `${operand(node.args[0])} \\times ${operand(node.args[1])}`;
+    case 'dot':
+      return `${operand(node.args[0])} \\cdot ${operand(node.args[1])}`;
     case 'had':
       return `${a[0]} \\odot ${a[1]}`;
     case 'inner':
@@ -180,7 +199,7 @@ function operand(node: Node | undefined): string {
   if (node.k === 'op' && (node.op === 'add' || node.op === 'sub' || node.op === 'neg')) {
     return `\\left(${text}\\right)`;
   }
-  if (node.k === 'op' && node.op === 'mul') return `{${text}}`;
+  if (node.k === 'op' && (node.op === 'mul' || node.op === 'dot')) return `{${text}}`;
   return text;
 }
 
@@ -194,7 +213,7 @@ function operand(node: Node | undefined): string {
 function base(node: Node | undefined): string {
   if (!node) return '';
   const text = renderNode(node);
-  if (node.k === 'op' && ['add', 'sub', 'neg', 'mul', 'cross', 'kron', 'had'].includes(node.op)) {
+  if (node.k === 'op' && ['add', 'sub', 'neg', 'mul', 'dot', 'cross', 'kron', 'had'].includes(node.op)) {
     return `\\left(${text}\\right)`;
   }
   return `{${text}}`;

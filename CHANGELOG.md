@@ -12,6 +12,12 @@ SAMOSA-Bench v0: the auditor's report card.
 
 - A function name was read as a variable when its argument had no parentheses, so `\log 6 = 3 \log 2`, `\exp[2x] = 2\exp[x]` and `\log|xy| = |x| \log|y|` came back as checkmarks, and `\sin^2 x + \cos^2 x = 1` as a cross. A known function always takes an argument now: a number, bars, square brackets, or the run of factors after it, with a chip when that run was a choice. `\sin^2 x`, `\log_2 x` and `\operatorname{tr}[A B]` are read; `\sin^{-1}` and an operator the engine does not know are questions.
 - `\lambda (A + B)` and `\sigma (a + b)` are products when the symbol was declared as a value. They were calls to an unknown function.
+- The power and the index of a norm were dropped, so `\|x\|^3 = \|x\|` and `\|x\|_\Sigma^2 = x^\top x` held. Even powers are exact now, `\|x\|_1` and `\|x\|_\infty` are read for a vector, any other index is a question. `\|A\|_2^2` is the square of the spectral norm, not of the Frobenius norm.
+- `5! = 5`, `|A| = A`, `A \oslash B = A \odot B` and `x \ast y = xy` were checkmarks. A factorial of a number is the number, the bars around a matrix are its determinant (with a chip), `\circ` is the element wise product (with a chip), and `\oslash` and `\ast` are questions.
+- A `vmatrix` is a determinant, an empty cell is a zero (with a chip), a `0` in a block matrix takes the size of its block, and the sizes `n+1` and `1+n` are one size. Block matrix products and inverses check.
+- The Gaussian density had the wrong constant and refused a scalar; the uniform density always came out as one, and is a question now.
+- `\phantom{y}` multiplied its content in, and `\tag` and `\label` stopped the row.
+- `1/2 x` was read as `1/(2x)` without a word. It is a question now, because half the papers mean the other thing, and `x/2y` leaves a chip.
 - Opening the card of a wrong step could take twenty seconds. The residual fit solved the same system on up to 56 choices of equations; one is enough.
 - An implication's checkmark carried no degree and no bound. It is priced now, from the degree of the premise solved for the pivot by Cramer's rule, and the card shows both.
 - A checkmark without a filled guarantee card leaves `check` as a question, never as a receipt with blanks: `hasGuarantee` is the guard, and `tests/guarantee.test.ts` holds every corpus to it.
@@ -22,6 +28,7 @@ SAMOSA-Bench v0: the auditor's report card.
 
 ### Added
 
+- `x \cdot y` is the inner product of two vectors, and `x \cdot A y` is x with A y.
 - `bench/` — SAMOSA-Bench, the measurement companion to the Cookbook and
   the ledger. 137 probes projected from the measured corpora (94 Cookbook
   identities, 43 false friends), a baseline runner (`pnpm bench:samosa`,

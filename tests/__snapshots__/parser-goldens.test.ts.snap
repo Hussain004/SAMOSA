@@ -44,7 +44,7 @@ exports[`the parser, on every row of the Menu and the Cookbook > cookbook/assoc 
             "op": "mul",
           },
         ],
-        "op": "mul",
+        "op": "dot",
       },
     },
   ],

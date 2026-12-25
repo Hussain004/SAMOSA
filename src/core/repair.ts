@@ -130,6 +130,11 @@ interface Mutation {
   apply: (node: Node) => Node | null;
 }
 
+/** A product, written with a dot or without. */
+function isProduct(node: Node): node is Extract<Node, { k: 'op' }> {
+  return node.k === 'op' && (node.op === 'mul' || node.op === 'dot');
+}
+
 /**
  * The mistake catalog of Appendix B, in the shapes the IR can express.
  *
@@ -144,7 +149,7 @@ export const MUTATIONS: Mutation[] = [
     apply: (node) => {
       if (node.k !== 'op' || node.op !== 'T') return null;
       const arg = node.args[0];
-      if (arg.k !== 'op' || arg.op !== 'mul') return null;
+      if (!isProduct(arg)) return null;
       return { ...node, args: [{ ...arg, args: [arg.args[1], arg.args[0]] }] };
     },
   },
@@ -154,7 +159,7 @@ export const MUTATIONS: Mutation[] = [
     apply: (node) => {
       if (node.k !== 'op' || node.op !== 'inv') return null;
       const arg = node.args[0];
-      if (arg.k !== 'op' || arg.op !== 'mul') return null;
+      if (!isProduct(arg)) return null;
       return {
         ...node,
         args: [
@@ -190,7 +195,7 @@ export const MUTATIONS: Mutation[] = [
     title: 'an inverse where there should be none, or the other way round',
     apply: (node) => {
       if (node.k === 'op' && node.op === 'inv') return node.args[0];
-      if (node.k === 'op' && (node.op === 'mul' || node.op === 'add' || node.op === 'sub')) {
+      if (node.k === 'op' && (node.op === 'mul' || node.op === 'dot' || node.op === 'add' || node.op === 'sub')) {
         for (const arg of node.args) {
           if (arg.k === 'op' && arg.op === 'inv' && !isInvertedTwice(arg)) {
             return { ...node, args: node.args.map((a) => (a === arg ? a.args[0] : a)) };
@@ -214,7 +219,7 @@ export const MUTATIONS: Mutation[] = [
     id: 'A2',
     title: 'a factor of two',
     apply: (node) => {
-      if (node.k !== 'op' || node.op !== 'mul') return null;
+      if (!isProduct(node)) return null;
       const a = node.args[0];
       const b = node.args[1];
       if (a.k === 'num' && a.value.n === 2) return { ...node, args: [a, b] };
@@ -235,7 +240,7 @@ export const MUTATIONS: Mutation[] = [
     id: 'C1',
     title: 'two factors are swapped',
     apply: (node) => {
-      if (node.k !== 'op' || node.op !== 'mul') return null;
+      if (!isProduct(node)) return null;
       return { ...node, args: [node.args[1], node.args[0]] };
     },
   },
@@ -276,7 +281,7 @@ export const MUTATIONS: Mutation[] = [
     id: 'G1',
     title: 'the gradient of a quadratic form assumes symmetry',
     apply: (node) => {
-      if (node.k !== 'op' || node.op !== 'mul') return null;
+      if (!isProduct(node)) return null;
       return null;
     },
   },

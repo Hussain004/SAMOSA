@@ -65,6 +65,11 @@ export interface Deg {
 export const ZERO_DEG: Deg = { n: 0, d: 0 };
 export const LEAF_DEG: Deg = { n: 1, d: 0 };
 
+/** The names a built size such as `(1+n)*m` is made from. */
+export function sizeNames(size: string): string[] {
+  return size.match(/[^+*()]+/g)?.filter((part) => !/^\d+$/.test(part)) ?? [];
+}
+
 /** Union find over the dimension variables. */
 export class Dims {
   private parent = new Map<string, string>();
@@ -88,6 +93,15 @@ export class Dims {
     const ra = this.find(a);
     const rb = this.find(b);
     if (ra === rb) return;
+    // a size built from others, like n+m, stays the root over a size the
+    // engine invented, so its value can be read off it. Not when it is built
+    // from that very size: k = k+n has no value to read
+    for (const [built, fresh] of [[ra, rb], [rb, ra]]) {
+      if (/[+*]/.test(built) && /^#\d/.test(fresh) && !this.mentions(built, fresh)) {
+        this.parent.set(fresh, built);
+        return;
+      }
+    }
     const rankA = this.rank.get(ra) ?? 0;
     const rankB = this.rank.get(rb) ?? 0;
     if (rankA < rankB) this.parent.set(ra, rb);
@@ -96,6 +110,14 @@ export class Dims {
       this.parent.set(rb, ra);
       this.rank.set(ra, rankA + 1);
     }
+  }
+
+  /** Is this built size made from that root, directly or through another? */
+  private mentions(built: string, root: string): boolean {
+    return sizeNames(built).some((name) => {
+      const r = this.find(name);
+      return r === root || r === built || (/[+*]/.test(r) && this.mentions(r, root));
+    });
   }
 
   /** The dimension variables in a stable order. */
@@ -344,7 +366,7 @@ export function inferType(ctx: TypeContext, node: Node): Ty {
         let h: Dim | null = null;
         for (const cell of row) {
           const t = types.get(cell);
-          if (!t) continue;
+          if (!t || isZeroCell(cell)) continue;
           h = h === null ? rowsOf(t) : (unifyDim(ctx, h, rowsOf(t), 'a block row', node.span) ?? h);
         }
         heights.push(h ?? 1);
@@ -354,7 +376,7 @@ export function inferType(ctx: TypeContext, node: Node): Ty {
         let w: Dim | null = null;
         for (const row of node.rows) {
           const t = types.get(row[j]);
-          if (!t) continue;
+          if (!t || isZeroCell(row[j])) continue;
           w = w === null ? colsOf(t) : (unifyDim(ctx, w, colsOf(t), 'a block column', node.span) ?? w);
         }
         widths.push(w ?? 1);
@@ -386,6 +408,11 @@ export function inferType(ctx: TypeContext, node: Node): Ty {
     case 'raw':
       return { t: 'poly' };
   }
+}
+
+/** A zero written in a block matrix is the zero block of whatever size fits. */
+export function isZeroCell(cell: Node): boolean {
+  return cell.k === 'num' && cell.value.n === 0;
 }
 
 /** The type of a symbol, from its declaration or from the heuristics. */
@@ -746,6 +773,15 @@ function opType(ctx: TypeContext, node: Extract<Node, { k: 'op' }>): Ty {
       (node as { op: string }).op = 'mul';
       return productType(ctx, a, b, node.span);
     }
+    case 'dot': {
+      const a = args[0];
+      const b = args[1];
+      const vectors = isMatrix(a) && isMatrix(b) && a.c === 1 && b.c === 1 && a.r !== 1 && b.r !== 1;
+      (node as { op: string }).op = vectors ? 'inner' : 'mul';
+      if (!vectors) return productType(ctx, a, b, node.span);
+      unifyDim(ctx, a.r, b.r, 'in an inner product', node.span);
+      return { t: 'scalar' };
+    }
     case 'mul':
       return productType(ctx, args[0], args[1], node.span);
     case 'div': {
@@ -793,12 +829,34 @@ function opType(ctx: TypeContext, node: Extract<Node, { k: 'op' }>): Ty {
     }
     case 'tr':
     case 'det':
-    case 'norm2':
     case 'frob':
-    case 'norm':
     case 'normF':
-    case 'abs':
       return { t: 'scalar' };
+    case 'norm2':
+    case 'norm': {
+      // the norm of a matrix without an F is the spectral one, and its square
+      // is not the sum of the squares of the entries
+      if (isWideMatrix(args[0])) {
+        addNote(ctx, 'the norm of a matrix is read as the spectral norm; write \\|A\\|_F for the Frobenius norm', node.span);
+        if (node.op === 'norm2') {
+          const norm: Node = { k: 'op', op: 'norm', args: node.args, span: node.span };
+          const two: Node = { k: 'num', value: { n: 2, d: 1 }, span: node.span };
+          Object.assign(node, { op: 'pow', args: [norm, two] });
+        }
+      }
+      return { t: 'scalar' };
+    }
+    case 'abs': {
+      const a = args[0];
+      if (isMatrix(a) && isWideMatrix(a)) {
+        addNote(ctx, 'the bars around a matrix are read as its determinant', node.span);
+        unifyDim(ctx, a.r, a.c, 'in a determinant', node.span);
+        (node as { op: string }).op = 'det';
+      } else if (isMatrix(a) && !(a.r === 1 && a.c === 1)) {
+        ctx.errors.push({ message: 'the bars around a vector are not read; write \\|x\\| for its norm', span: node.span, kind: 'unknown-function' });
+      }
+      return { t: 'scalar' };
+    }
     case 'adj': {
       const a = args[0];
       if (isMatrix(a)) {
@@ -848,19 +906,28 @@ function opType(ctx: TypeContext, node: Extract<Node, { k: 'op' }>): Ty {
   }
 }
 
+/** Is this a matrix with more than one row and more than one column? */
+function isWideMatrix(t: Ty): boolean {
+  return isMatrix(t) && t.r !== 1 && t.c !== 1;
+}
+
+/** Both orders of a sum or a product of sizes are the same size: n+1 is 1+n. */
+function builtDim(parts: Dim[], sign: '+' | '*'): Dim {
+  const names = parts.map(dimName).map((n) => (sign === '*' && n.includes('+') ? `(${n})` : n));
+  return { v: names.sort().join(sign) };
+}
+
 function mulDim(a: Dim, b: Dim): Dim {
   if (typeof a === 'number' && typeof b === 'number') return a * b;
-  if (typeof a === 'number') return { v: `${a}*${dimName(b)}` };
-  if (typeof b === 'number') return { v: `${dimName(a)}*${b}` };
-  return { v: `${dimName(a)}*${dimName(b)}` };
+  if (a === 1) return b;
+  if (b === 1) return a;
+  return builtDim([a, b], '*');
 }
 
 /** The sum of two dimensions, as a block shape needs. */
 function addDim(a: Dim, b: Dim): Dim {
   if (typeof a === 'number' && typeof b === 'number') return a + b;
-  if (typeof a === 'number') return { v: `${a}+${dimName(b)}` };
-  if (typeof b === 'number') return { v: `${dimName(a)}+${b}` };
-  return { v: `${dimName(a)}+${dimName(b)}` };
+  return builtDim([a, b], '+');
 }
 
 /** The type of a product of two factors. */
@@ -885,6 +952,8 @@ function callType(ctx: TypeContext, fn: string, args: Node[], span: Span): Ty {
     case 'trace':
     case 'norm':
     case 'logdet':
+    case 'norm1':
+    case 'normInf':
       return { t: 'scalar' };
     case 'var': {
       // the variance of a vector is its covariance matrix
@@ -1028,6 +1097,7 @@ export function degreeOf(
         case 'neg':
           return args[0];
         case 'mul':
+        case 'dot':
         case 'cross':
         case 'kron':
         case 'had':
@@ -1192,7 +1262,37 @@ function dimSize(ctx: TypeContext, d: Dim, sizes: Map<string, number>): number {
   if (pinned !== undefined) return pinned;
   const fixed = fixedSize(ctx, root);
   if (fixed !== undefined) return fixed;
-  return sizes.get(root) ?? 3;
+  const size = sizes.get(root);
+  if (size !== undefined) return size;
+  // a size built from others, the n+m of a block matrix
+  if (/[+*]/.test(root)) {
+    return builtSize(root, (name) => (ctx.dims.find(name) === root ? 3 : dimSize(ctx, { v: name }, sizes)));
+  }
+  return 3;
+}
+
+/** The value of a built size such as `(1+n)*m`, given the values of its names. */
+function builtSize(text: string, valueOf: (name: string) => number): number {
+  const parts = text.match(/[^+*()]+|[+*()]/g) ?? [];
+  let at = 0;
+  const factor = (): number => {
+    const t = parts[at++] ?? '1';
+    if (t !== '(') return /^\d+$/.test(t) ? Number(t) : valueOf(t);
+    const inside = sum();
+    at++;
+    return inside;
+  };
+  const product = (): number => {
+    let acc = factor();
+    while (parts[at] === '*') { at++; acc *= factor(); }
+    return acc;
+  };
+  const sum = (): number => {
+    let acc = product();
+    while (parts[at] === '+') { at++; acc += product(); }
+    return acc;
+  };
+  return sum();
 }
 
 function matrixSize(ctx: TypeContext, node: Node, sizes: Map<string, number>): number {

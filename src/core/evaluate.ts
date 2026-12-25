@@ -31,6 +31,7 @@ import { matNorm } from './linalg.ts';
 import { degreeInVar, evaluateExpectation, ruleFor, type QuadVar } from './quadrature.ts';
 import { isMatrixVal, isScalarVal, scalar, type Val } from './value.ts';
 import type { Rng } from './prng.ts';
+import { isZeroCell } from './types.ts';
 
 /**
  * The evaluation kernels.
@@ -257,9 +258,11 @@ export function evalNode<T>(f: Field<T>, node: Node, env: EvalEnv<T>): Val<T> {
       // a condition is read by the case that owns it, not evaluated as a value
       throw new EvalError('a case condition is not a value');
     case 'block': {
-      const rows = node.rows.map((row) => row.map((cell) => evalNode(f, cell, env)));
-      const mats = rows.map((row) => row.map((cell) => cellMatrix(cell)));
-      return { k: 'm', m: block(mats) };
+      const mats = node.rows.map((row) => row.map((cell) => (isZeroCell(cell) ? null : cellMatrix(evalNode(f, cell, env)))));
+      // a zero takes the height of its row and the width of its column
+      const height = (i: number) => mats[i].find((m) => m)?.r ?? 1;
+      const width = (j: number) => mats.map((row) => row[j]).find((m) => m)?.c ?? 1;
+      return { k: 'm', m: block(mats.map((row, i) => row.map((m, j) => m ?? zeros<T>(height(i), width(j), f.zero)))) };
     }
     case 'raw':
       throw new EvalError(`unsupported construct: ${node.text}`);
@@ -471,6 +474,9 @@ function evalOp<T>(f: Field<T>, op: string, args: Val<T>[], _env: EvalEnv<T>): V
       }
       return { k: 'm', m: cofactors };
     }
+    case 'dot':
+      // the types make an inner product or a product of it before it gets here
+      return evalOp(f, args.every((a) => isMatrixVal(a) && a.m.c === 1 && a.m.r > 1) ? 'inner' : 'mul', args, _env);
     case 'cross': {
       const a = args[0];
       const b = args[1];
@@ -507,7 +513,9 @@ function evalOp<T>(f: Field<T>, op: string, args: Val<T>[], _env: EvalEnv<T>): V
     case 'abs': {
       const a = args[0];
       if (isScalarVal(a)) return scalar(f.abs(a.v));
-      return { k: 'm', m: requireMatrix(a, 'an absolute value') };
+      const one = scalarOf(a);
+      if (one === null) throw new EvalError('the bars around a matrix are its determinant, not an absolute value');
+      return scalar(f.abs(one));
     }
     case 'sqrtm': {
       // a scalar square root is exact element wise. A matrix square root is
@@ -588,21 +596,26 @@ function evalCall<T>(f: Field<T>, fn: string, args: Val<T>[], env: EvalEnv<T>): 
       const m = requireMatrix(a0, 'a log determinant');
       return scalar(f.log(matDet(f, m)));
     }
+    case 'norm1':
+    case 'normInf': {
+      const m = cellMatrix(a0);
+      if (m.r > 1 && m.c > 1) throw new EvalError('this norm is not read for a matrix, only for a vector');
+      return scalar(
+        m.d.map((x) => f.abs(x)).reduce((acc, x) => (fn === 'norm1' ? f.add(acc, x) : f.cmp(x, acc) > 0 ? x : acc), f.zero),
+      );
+    }
     case 'normalDensity': {
-      // N(x; mu, Sigma)
-      const x = requireMatrix(args[0], 'a density');
-      const mu = requireMatrix(args[1], 'a density');
-      const sigma = requireMatrix(args[2], 'a density');
+      // N(x; mu, Sigma), for a vector or a scalar
+      if (args.length !== 3) throw new EvalError('a Gaussian density is not read without its point, its mean and its covariance');
+      const [x, mu, sigma] = args.map((a) => cellMatrix(a));
       const diff = matSub(f, x, mu);
-      const inv = matInv(f, sigma);
-      const quad = inner(f, diff, matMul(f, inv, diff));
-      const n = x.c;
-      const logNorm = f.mul(f.fromRational(-1, 2), f.log(matDet(f, sigma)));
-      const logTwoPi = f.mul(f.fromRational(-1, 2), f.mul(f.fromRational(n, 1), f.log(f.mul(f.fromRational(2, 1), f.log(f.exp(f.one))))));
-      return scalar(f.exp(f.add(f.add(logNorm, logTwoPi), f.mul(f.fromRational(-1, 2), quad))));
+      const quad = inner(f, diff, matMul(f, matInv(f, sigma), diff));
+      // log((2 pi)^n det Sigma), and the whole of it over minus two
+      const logDet = f.add(f.log(matDet(f, sigma)), f.mul(f.fromRational(x.r, 1), f.log(f.mul(f.fromRational(2, 1), f.pi))));
+      return scalar(f.exp(f.mul(f.fromRational(-1, 2), f.add(logDet, quad))));
     }
     case 'uniformDensity':
-      return scalar(f.one);
+      throw new EvalError('the uniform density is not read');
     default: {
       // a function the derivation defined itself: apply it, binding its
       // parameters to the arguments

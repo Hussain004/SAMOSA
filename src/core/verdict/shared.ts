@@ -156,7 +156,7 @@ export function defNameOf(lhs: Node | undefined, ctx: TypeContext): string | und
     const decl = ctx.decls.get(lhs.fn);
     if (decl && decl.kind === 'function') return lhs.fn;
     // tr, det and the rest are functions, not variables
-    if (DEFAULT_FUNCTIONS.has(lhs.fn)) return undefined;
+    if (DEFAULT_FUNCTIONS.has(lhs.fn) || /^(normal|uniform)Density$|^norm(1|Inf)$/.test(lhs.fn)) return undefined;
     return lhs.fn;
   }
   return undefined;

@@ -115,6 +115,7 @@ export function degreeInVar(node: Node, name: string): number {
         case 'neg':
           return degreeInVar(node.args[0], name);
         case 'mul':
+        case 'dot':
         case 'cross':
         case 'kron':
         case 'had':

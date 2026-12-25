@@ -2,7 +2,7 @@
 
 The plausible-but-false identities, and the checkmarks SAMOSA had not earned.
 
-## The 45 friends nobody wants
+## The 54 friends nobody wants
 
 These are the mistakes people actually write. None of them may ever come
 back ok: the structures test holds the engine to this list on every commit,
@@ -56,6 +56,15 @@ is missing, the step is unchecked, which is honest, never a checkmark.
 | the conjugate of a complex number is not the number | `\operatorname{conj}(x) = x` |
 | conj(x)^2 = x^2 for complex x | `\operatorname{conj}(x)^2 = x^2` |
 | block rows do not commute | `\begin{pmatrix} A & B \end{pmatrix} = \begin{pmatrix} B & A \end{pmatrix}` |
+| the log is not linear in its argument | `\log 6 = 3 \log 2` |
+| the exponential is not linear in its argument | `\exp[2 x] = 2 \exp[x]` |
+| the determinant does not pull a scalar out once | `\det[2 A] = 2 \det[A]` |
+| the log of a product is not a product with the log | `\log\|x y\| = \|x\| \log\|y\|` |
+| the squared spectral norm is not the squared Frobenius norm | `\\|A\\|_2^2 = \\|A\\|_F^2` |
+| a norm with an index is not the Euclidean one | `\\|x\\|_1^2 = x^\top x` |
+| the determinant of a scaled matrix, in bars | `\|2 A\| = 2 \|A\|` |
+| the Hadamard product written as a circle is not the matrix product | `A \circ B = A B` |
+| the off diagonal block of a triangular inverse has a sign | `\begin{pmatrix} A & B \\ 0 & D \end{pmatrix}^{-1} = \begin{pmatrix} A^{-1} & A^{-1} B D^{-1} \\ 0 & D^{-1} \end{pmatrix}` |
 
 ## The dated list of false checkmarks found and fixed
 
@@ -85,6 +94,24 @@ list cannot silently grow stale.
 **a product over an index that was summed.**
 
 > A product over an index was summed: `\prod_{i=1}^{n} x_i = \sum_{i=1}^{n} x_i` came back as a checkmark.
+
+### 2026-12-25 — unreleased
+
+**a function name read as a variable.**
+
+> A function name was read as a variable when its argument had no parentheses, so `\log 6 = 3 \log 2`, `\exp[2x] = 2\exp[x]` and `\log|xy| = |x| \log|y|` came back as checkmarks
+
+### 2026-12-25 — unreleased
+
+**the power and the index of a norm, dropped.**
+
+> The power and the index of a norm were dropped, so `\|x\|^3 = \|x\|` and `\|x\|_\Sigma^2 = x^\top x` held.
+
+### 2026-12-25 — unreleased
+
+**operators read as their neighbours.**
+
+> `5! = 5`, `|A| = A`, `A \oslash B = A \odot B` and `x \ast y = xy` were checkmarks.
 
 
 ## The method

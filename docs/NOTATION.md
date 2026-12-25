@@ -36,6 +36,12 @@ a parenthesis, `f(x)`, is a call.
 
 `a \times b` between two column vectors is the cross product, which makes
 both of them size 3. Anywhere else `\times` is the ordinary product.
+`a \cdot b` between two column vectors is their inner product, and the
+ordinary product anywhere else.
+
+A function takes the run of factors after it: `\log x y` is `\log(x y)`, with
+a chip. `a/bc` is `a/(bc)`, with a chip; a number, a slash and a product, as in
+`1/2 x`, is a question, because it is written for both `x/2` and `1/(2x)`.
 
 ## Scripts
 
@@ -56,6 +62,11 @@ both of them size 3. Anywhere else `\times` is the ordinary product.
 | `\begin{bmatrix} … \end{bmatrix}` | a block matrix, the blocks are its rows |
 | `\|A\|_F` | the Frobenius norm |
 | `\|A\|` | the spectral norm, with a chip |
+| `\|x\|_1`, `\|x\|_\infty` | the one norm and the infinity norm of a vector |
+| single bars around a matrix | the determinant, with a chip |
+| `A \circ B` | the element wise product, with a chip; so is `\odot`, without one |
+| an empty matrix cell | zero, with a chip |
+| `vmatrix` | the determinant |
 
 ## Functions
 
