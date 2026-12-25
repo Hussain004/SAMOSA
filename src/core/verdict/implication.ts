@@ -23,7 +23,7 @@ import {
   collectDimVars,
   collectAssumptions,
   collectSymbols,
-  sampleFor,
+  sampleFor, bindSample,
   asScalar,
   settingKey,
   valuesEqual,
@@ -291,8 +291,7 @@ export function runImplicationTrial(
 
   const sampled = sampleFor(ctx, step, defs, setting, sampler);
   if (sampled === 'unknown') return { kind: 'unknown', message: 'could not sample an instance' };
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
 
   const conclusionLhs = conclusion.lhs;
   const pivot = conclusionLhs && conclusionLhs.k === 'sym' ? conclusionLhs.name : undefined;
@@ -522,8 +521,7 @@ function newtonImplication(
 
   const sampled = sampleFor(ctx, step, defs, setting, sampler);
   if (sampled === 'unknown') return null;
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
 
   const conclusion = step.conclusion!;
   const pivot = conclusion.lhs && conclusion.lhs.k === 'sym' ? conclusion.lhs.name : undefined;

@@ -26,12 +26,13 @@ import {
   DomainError,
   type Mat,
 } from './linalg.ts';
-import type { Node } from './ir.ts';
+import { childrenOf, type Node } from './ir.ts';
 import { matNorm } from './linalg.ts';
 import { degreeInVar, evaluateExpectation, ruleFor, type QuadVar } from './quadrature.ts';
 import { isMatrixVal, isScalarVal, scalar, type Val } from './value.ts';
 import type { Rng } from './prng.ts';
 import { isZeroCell } from './types.ts';
+import { indexedName, indexValue, memberName, mentionsIndex } from './indices.ts';
 
 /**
  * The evaluation kernels.
@@ -63,22 +64,19 @@ export interface EvalEnv<T> {
   quad: Map<string, QuadVar<any>>;
   /** the sizes of the current instance: the dimension variables */
   sizes: Map<string, number>;
+  /** the value of every index the enclosing sums bind */
+  index: Map<string, number>;
+  /** the symbols that are whole numbers in this instance */
+  ints: Map<string, number>;
+  /** draws one member of an indexed family, `x_3` of `x_i` */
+  draw?: (name: string, key: string) => Val<T> | null;
   random: Rng;
 }
 
 export function makeEnv<T>(field: Field<T>, random: Rng): EvalEnv<T> {
-  return { field, values: new Map(), defs: new Map(), memo: new Map(), quad: new Map(), sizes: new Map(), random };
+  return { field, values: new Map(), defs: new Map(), memo: new Map(), quad: new Map(), sizes: new Map(), index: new Map(), ints: new Map(), random };
 }
 
-/**
- * The value of an indexed component, like `z_i` or `A_{ij}`.
- *
- * The component is not a free symbol: it is an entry of the vector or matrix
- * the base names, read with the index the enclosing sum bound in the
- * environment. A digit is a literal position; a letter is a bound variable.
- * Components are deliberately not memoized, because they depend on the
- * bound values.
- */
 /** The truth of a case condition, for the reals. */
 function evalCondition<T>(f: Field<T>, node: Node, env: EvalEnv<T>): boolean {
   if (node.k !== 'cond') {
@@ -108,42 +106,124 @@ function evalCondition<T>(f: Field<T>, node: Node, env: EvalEnv<T>): boolean {
   }
 }
 
-function componentValue<T>(f: Field<T>, node: Node, env: EvalEnv<T>): Val<T> | null {
-  if (node.k !== 'sym') return null;
-  const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(node.name);
-  if (!m) return null;
-  const base = m[1];
-  const subText = m[2];
-  const baseVal = env.values.get(base);
-  if (!baseVal || baseVal.k !== 'm') return null;
-  const letters = subText.split('');
-  const indexOf = (letter: string, upper: number): number | null => {
-    if (/^[0-9]+$/.test(letter)) {
-      const k = parseInt(letter, 10) - 1;
-      return k >= 0 && k < upper ? k : null;
-    }
-    const bound = env.values.get(letter);
-    if (!bound || bound.k !== 's') return null;
-    const k = f.toNumber(bound.v);
-    const idx = Math.round(k);
-    if (!Number.isFinite(k) || Math.abs(k - idx) > 1e-6) return null;
-    const zeroBased = idx - 1;
-    if (zeroBased < 0 || zeroBased >= upper) {
-      throw new EvalError(`the index ${letter} is out of bounds`);
-    }
-    return zeroBased;
-  };
-  const mat = baseVal.m;
-  if (mat.c === 1) {
-    if (letters.length !== 1) return null;
-    const row = indexOf(letters[0], mat.r);
-    return row === null ? null : scalar(mat.d[row]);
+/** The whole number an index letter stands for, if it stands for one. */
+function letterValue(env: EvalEnv<unknown>, letter: string): number | undefined {
+  return env.index.get(letter) ?? env.ints.get(letter) ?? env.sizes.get(letter);
+}
+
+/** The value of an expression that is a whole number by itself: n - 1, 2i + 1. */
+function wholeValue(node: Node | undefined, env: EvalEnv<any>): number | null {
+  if (!node) return null;
+  if (node.k === 'num') return node.value.d === 1 ? node.value.n : null;
+  if (node.k === 'sym') return letterValue(env, node.name) ?? null;
+  if (node.k !== 'op') return null;
+  const [a, b] = node.args.map((arg) => wholeValue(arg, env));
+  if (a === null || b === null) return null;
+  switch (node.op) {
+    case 'neg':
+      return -a;
+    case 'add':
+      return a + b;
+    case 'sub':
+      return a - b;
+    case 'mul':
+    case 'dot':
+      return a * b;
+    case 'div':
+      return b !== 0 && a % b === 0 ? a / b : null;
+    default:
+      return null;
   }
-  if (letters.length !== 2) return null;
-  const row = indexOf(letters[0], mat.r);
-  const col = indexOf(letters[1], mat.c);
+}
+
+/** Runs something with an index bound to a value, and puts the environment back. */
+function withIndex<T, R>(env: EvalEnv<T>, name: string, value: number, run: () => R): R {
+  const { values, index } = env;
+  const before = values.get(name);
+  const indexBefore = index.get(name);
+  values.set(name, scalar(env.field.fromRational(value, 1)));
+  index.set(name, value);
+  try {
+    return run();
+  } finally {
+    if (before) values.set(name, before);
+    else values.delete(name);
+    if (indexBefore === undefined) index.delete(name);
+    else index.set(name, indexBefore);
+  }
+}
+
+/** Does this expression depend on an index that is bound right now? */
+function usesIndex(node: Node, env: EvalEnv<unknown>, seen: Set<string> = new Set()): boolean {
+  if (node.k === 'sym') {
+    if (env.index.has(node.name) || mentionsIndex(node.name, (letter) => env.index.has(letter))) return true;
+    const def = env.defs.get(node.name);
+    if (!def || seen.has(node.name)) return false;
+    seen.add(node.name);
+    return usesIndex(def, env, seen);
+  }
+  return childrenOf(node).some((child) => usesIndex(child, env, seen));
+}
+
+/**
+ * A member of an indexed family: `x_i` under a sum over i.
+ *
+ * It is the family's own definition at that index, when the derivation has
+ * one, and otherwise the instance the sampler draws for that index. It is
+ * never the value of the name itself: that would make it a constant.
+ */
+function memberValue<T>(f: Field<T>, name: string, env: EvalEnv<T>): Val<T> {
+  const value = (letter: string) => letterValue(env, letter);
+  const parts = indexedName(name)!;
+  for (const [defined, body] of env.defs) {
+    const pattern = indexedName(defined);
+    if (!pattern || pattern.base !== parts.base || pattern.indices.length !== parts.indices.length) continue;
+    if (!pattern.indices.every((letter) => /^[A-Za-z]$/.test(letter))) continue;
+    const at = parts.indices.map((expr) => indexValue(expr, value));
+    if (at.some((v) => v === null)) continue;
+    const run = pattern.indices.reduceRight<() => Val<T>>(
+      (inner, letter, i) => () => withIndex(env, letter, at[i]!, inner),
+      () => evalNode(f, body, env),
+    );
+    return run();
+  }
+  const key = memberName(name, value);
+  const member = env.values.get(key) ?? env.draw?.(name, key);
+  if (member) return member;
+  // a name that only mentions a size is still one symbol, when nothing draws
+  const fixed = mentionsIndex(name, (letter) => env.index.has(letter)) ? undefined : env.values.get(name);
+  if (fixed) return fixed;
+  if (env.quad.has(name)) throw new EvalError(`a sum over the random variables ${name} is not read`);
+  throw new EvalError(`the family ${name} is not read here; declare ${name}`);
+}
+
+/**
+ * The value of an indexed component, like `z_i` or `A_{ij}`.
+ *
+ * The component is not a free symbol: it is an entry of the vector or matrix
+ * the base names, read with the index the enclosing sum bound in the
+ * environment. A digit is a literal position; a letter is a bound variable.
+ * Components are deliberately not memoized, because they depend on the
+ * bound values.
+ */
+function componentValue<T>(f: Field<T>, node: Extract<Node, { k: 'sym' }>, env: EvalEnv<T>): Val<T> | null {
+  const parts = indexedName(node.name);
+  if (!parts) return null;
+  const { base, indices } = parts;
+  const baseVal = env.values.get(base) ?? (env.defs.has(base) ? evalNode(f, { ...node, name: base }, env) : undefined);
+  if (!baseVal || baseVal.k !== 'm') return null;
+  const mat = baseVal.m;
+  // A_{12} is the entry in row 1 and column 2
+  const list = mat.c !== 1 && indices.length === 1 && /^\d\d$/.test(indices[0]) ? [...indices[0]] : indices;
+  if (list.length !== (mat.c === 1 ? 1 : 2)) return null;
+  const at = list.map((expr) => indexValue(expr, (letter) => letterValue(env, letter)));
+  const [row, col = 1] = at;
   if (row === null || col === null) return null;
-  return scalar(mat.d[row * mat.c + col]);
+  if (row < 1 || row > mat.r || col < 1 || col > mat.c) {
+    // a larger size may have this entry
+    throw new DomainError(`${base} has no entry ${at.join(', ')} at this size`);
+  }
+  return scalar(mat.d[(row - 1) * mat.c + col - 1]);
 }
 
 function requireMatrix<T>(val: Val<T>, what: string): Mat<T> {
@@ -168,25 +248,31 @@ export function evalNode<T>(f: Field<T>, node: Node, env: EvalEnv<T>): Val<T> {
     case 'num':
       return scalar(f.fromRational(node.value.n, node.value.d));
     case 'sym': {
-      const direct = env.values.get(node.name);
+      // x_i under a sum over i, and x_{n+1} where n is a size
+      const member = mentionsIndex(node.name, (letter) => env.index.has(letter) || env.ints.has(letter));
+      const direct = member ? undefined : env.values.get(node.name);
       if (direct) return direct;
       const def = env.defs.get(node.name);
       if (def) {
-        const cached = env.memo.get(node.name);
+        // a definition written with a bound index has a value for each one
+        const varies = env.index.size > 0 && usesIndex(def, env);
+        const cached = varies ? undefined : env.memo.get(node.name);
         if (cached) return cached;
         const value = evalNode(f, def, env);
-        env.memo.set(node.name, value);
+        if (!varies) env.memo.set(node.name, value);
         return value;
       }
       // a component of a declared vector or matrix, not a free symbol
       const component = componentValue(f, node, env);
       if (component) return component;
+      if (member) return memberValue(f, node.name, env);
       throw new EvalError(`no value for ${node.name}`);
     }
     case 'op':
       if (node.op === 'pow' && node.args[1]?.k === 'num' && node.args[1].value.d !== 1) {
         return rationalPower(f, evalNode(f, node.args[0], env), node.args[1].value);
       }
+      if (node.op === 'pow') return power(f, node, env);
       return evalOp(f, node.op, node.args.map((a) => evalNode(f, a, env)), env);
     case 'call': {
       if (node.fn === 'var' || node.fn === 'cov') {
@@ -194,6 +280,7 @@ export function evalNode<T>(f: Field<T>, node: Node, env: EvalEnv<T>): Val<T> {
         const over = node.args[0]?.k === 'sym' ? [node.args[0].name] : [];
         return evalExpect(f, { k: 'expect', op: node.fn === 'var' ? 'Var' : 'Cov', args: node.args, over, span: node.span }, env);
       }
+      if (node.fn === 'factorial' || node.fn === 'binom') return counting(f, node, env);
       return evalCall(f, node.fn, node.args.map((a) => evalNode(f, a, env)), env);
     }
     case 'deriv':
@@ -201,17 +288,18 @@ export function evalNode<T>(f: Field<T>, node: Node, env: EvalEnv<T>): Val<T> {
     case 'expect':
       return evalExpect(f, node, env);
     case 'bigop': {
-      // a bare bound that names a dimension variable is the current size of
-      // the instance, not a random scalar: sum_{i=1}^n runs to n
-      const bound = (node: Node, what: string): number => {
-        if (node.k === 'sym' && env.sizes.has(node.name)) return env.sizes.get(node.name)!;
-        return Math.round(f.toNumber(requireScalar(evalNode(f, node, env), what)));
+      // a bound is a whole number: a literal, a size of the instance, an
+      // outer index, or arithmetic on those
+      const bound = (node: Node): number => {
+        const value = wholeValue(node, env);
+        if (value === null) throw new EvalError('the range of the sum is not read as whole numbers');
+        return value;
       };
-      const lo = node.lo ? bound(node.lo, 'a sum bound') : 1;
       if (node.hi === null) {
         throw new EvalError('the range of the sum is not given');
       }
-      const hi = bound(node.hi, 'a sum bound');
+      const lo = node.lo ? bound(node.lo) : 1;
+      const hi = bound(node.hi);
       // an unrolled sum is a polynomial of the body, and the row is honest
       // about that degree only while the range is small: a random scalar
       // bound used to unroll billions of terms and hang the engine
@@ -219,18 +307,12 @@ export function evalNode<T>(f: Field<T>, node: Node, env: EvalEnv<T>): Val<T> {
       if (hi - lo > UNROLL_CAP) {
         throw new EvalError(`the sum from ${lo} to ${hi} is too long to unroll`);
       }
-      if (hi < lo) {
+      if (hi < lo - 1) {
         throw new EvalError(`the sum from ${lo} to ${hi} runs backwards`);
       }
       let acc: Val<T> | null = null;
       for (let i = lo; i <= hi; i++) {
-        const saved = env.values.get(node.idx);
-        env.values.set(node.idx, scalar(f.fromRational(i, 1)));
-        env.memo.delete(node.idx);
-        const term = evalNode(f, node.body, env);
-        env.memo.delete(node.idx);
-        if (saved) env.values.set(node.idx, saved);
-        else env.values.delete(node.idx);
+        const term = withIndex(env, node.idx, i, () => evalNode(f, node.body, env));
         // a product multiplies its factors in order, left to right
         acc = acc === null ? term : evalOp(f, node.kind === 'prod' ? 'mul' : 'add', [acc, term], env);
       }
@@ -267,6 +349,45 @@ export function evalNode<T>(f: Field<T>, node: Node, env: EvalEnv<T>): Val<T> {
     case 'raw':
       throw new EvalError(`unsupported construct: ${node.text}`);
   }
+}
+
+/** The highest whole power the engine multiplies out. */
+const POWER_CAP = 1000;
+
+/**
+ * x^k for a whole k, which is exact over any field, and x^y for a real y,
+ * which is exp(y log x) and needs a positive base.
+ */
+function power<T>(f: Field<T>, node: Extract<Node, { k: 'op' }>, env: EvalEnv<T>): Val<T> {
+  const base = evalNode(f, node.args[0], env);
+  const k = wholeValue(node.args[1], env);
+  if (k !== null) {
+    if (Math.abs(k) > POWER_CAP) throw new EvalError(`the power ${k} is not read, it is too high`);
+    const raised = evalOp(f, 'pow', [base, scalar(f.fromRational(Math.abs(k), 1))], env, Math.abs(k));
+    return k < 0 ? evalOp(f, 'inv', [raised], env) : raised;
+  }
+  const x = scalarOf(base);
+  const y = scalarOf(evalNode(f, node.args[1], env));
+  if (x === null || y === null) throw new EvalError('a matrix to a power that is not a whole number is not read');
+  if (isGFpField(f) || isGFp2Field(f)) throw new EvalError('a real power is not read over a finite field');
+  if (f.cmp(x, f.zero) <= 0) throw new DomainError('a real power of a number that is not positive');
+  return scalar(f.exp(f.mul(y, f.log(x))));
+}
+
+/** n! and the binomial coefficient, of whole numbers. */
+function counting<T>(f: Field<T>, node: Extract<Node, { k: 'call' }>, env: EvalEnv<T>): Val<T> {
+  const [n, k] = node.args.map((arg) => wholeValue(arg, env));
+  const what = node.fn === 'binom' ? 'a binomial coefficient' : 'a factorial';
+  if (n === null || k === null) throw new EvalError(`${what} is not read for anything but whole numbers`);
+  if (n < 0 || n > POWER_CAP) throw new DomainError(`${what} of ${n}`);
+  let acc = f.one;
+  if (node.fn === 'factorial') {
+    for (let i = 2; i <= n; i++) acc = f.mul(acc, f.fromRational(i, 1));
+    return scalar(acc);
+  }
+  if (k < 0 || k > n) return scalar(f.zero);
+  for (let i = 1; i <= k; i++) acc = f.div(f.mul(acc, f.fromRational(n - k + i, 1)), f.fromRational(i, 1));
+  return scalar(acc);
 }
 
 /**
@@ -348,7 +469,7 @@ function evalExpect<T>(f: Field<T>, node: Extract<Node, { k: 'expect' }>, env: E
   return evalOp(f, 'sub', [both, product], env);
 }
 
-function evalOp<T>(f: Field<T>, op: string, args: Val<T>[], _env: EvalEnv<T>): Val<T> {
+function evalOp<T>(f: Field<T>, op: string, args: Val<T>[], _env: EvalEnv<T>, exponent = 2): Val<T> {
   switch (op) {
     case 'add':
     case 'sub': {
@@ -421,7 +542,7 @@ function evalOp<T>(f: Field<T>, op: string, args: Val<T>[], _env: EvalEnv<T>): V
     }
     case 'pow': {
       const a = args[0];
-      const k = nodeExponent(f, args[1]);
+      const k = exponent;
       if (isScalarVal(a)) {
         let acc = f.one;
         for (let i = 0; i < k; i++) acc = f.mul(acc, a.v);
@@ -528,19 +649,6 @@ function evalOp<T>(f: Field<T>, op: string, args: Val<T>[], _env: EvalEnv<T>): V
     default:
       throw new EvalError(`unknown operation ${op}`);
   }
-}
-
-function nodeExponent<T>(field: Field<T>, val: Val<T>): number {
-  if (isScalarVal(val)) {
-    // over a field whose values are plain numbers the direct read works;
-    // over the dual and hyperdual fields the value is an object, and the
-    // field's own toNumber reads the base value (review 7: the NaN made
-    // every power evaluate to one, which zeroed every tangent through it)
-    const direct = Number(val.v);
-    if (Number.isFinite(direct)) return Math.max(0, Math.round(direct));
-    return Math.max(0, Math.round(field.toNumber(val.v)));
-  }
-  return 2;
 }
 
 function evalCall<T>(f: Field<T>, fn: string, args: Val<T>[], env: EvalEnv<T>): Val<T> {
@@ -684,13 +792,22 @@ function toHyperDual<T>(f: Field<T>, m: Mat<T>): Mat<HyperDualValue> {
   };
 }
 
+/** The family draws of an environment, as constants of a dual field. */
+function lifted<T, D>(env: EvalEnv<T>, lift: (v: T) => D): EvalEnv<D>['draw'] {
+  return (name, key) => {
+    const val = env.draw?.(name, key);
+    if (!val) return null;
+    return isScalarVal(val) ? scalar(lift(val.v)) : { k: 'm', m: { ...val.m, d: val.m.d.map(lift) } };
+  };
+}
+
 function dualEnv<T>(env: EvalEnv<T>, dual: DualField<Field<T>>): EvalEnv<DualValue> {
   const values = new Map<string, Val<DualValue>>();
   for (const [name, val] of env.values) {
     if (isScalarVal(val)) values.set(name, scalar({ v: val.v, t: dual.base.zero }));
     else values.set(name, { k: 'm', m: toDual(dual.base, val.m) });
   }
-  return { field: dual, values, defs: env.defs, memo: new Map(), quad: new Map(), sizes: env.sizes, random: env.random };
+  return { field: dual, values, defs: env.defs, memo: new Map(), quad: new Map(), sizes: env.sizes, index: new Map(env.index), ints: env.ints, draw: lifted(env, (v) => ({ v, t: dual.base.zero })), random: env.random };
 }
 
 function hyperEnv<T>(env: EvalEnv<T>, hyper: HyperDualField<Field<T>>): EvalEnv<HyperDualValue> {
@@ -702,7 +819,7 @@ function hyperEnv<T>(env: EvalEnv<T>, hyper: HyperDualField<Field<T>>): EvalEnv<
       values.set(name, { k: 'm', m: toHyperDual(hyper.base, val.m) });
     }
   }
-  return { field: hyper, values, defs: env.defs, memo: new Map(), quad: new Map(), sizes: env.sizes, random: env.random };
+  return { field: hyper, values, defs: env.defs, memo: new Map(), quad: new Map(), sizes: env.sizes, index: new Map(env.index), ints: env.ints, draw: lifted(env, (v) => ({ v, e1: hyper.base.zero, e2: hyper.base.zero, e12: hyper.base.zero })), random: env.random };
 }
 
 /**

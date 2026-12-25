@@ -331,7 +331,11 @@ export class Sampler<T> {
     if (isGFpField(f)) return randField(this.rng, f.p) as T;
     if (f instanceof GFp2Field) return f.random(this.rng) as T;
     const z = this.norm();
-    const sign = ((variety >> index) & 1) === 1 ? -1 : 1;
+    // the trial index spreads the signs of the first three symbols over all
+    // eight combinations; the ones after them were always positive, so they
+    // draw theirs
+    const negative = index < 3 ? ((variety >> index) & 1) === 1 : this.rng() < 0.5;
+    const sign = negative ? -1 : 1;
     const cls = (variety + index) % 3;
     const magnitude =
       cls === 0

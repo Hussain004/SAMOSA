@@ -1,5 +1,5 @@
-import type { Node } from './ir.ts';
-import { fixedSize, sizeNames, type TypeContext } from './types.ts';
+import { childrenOf, type Node } from './ir.ts';
+import { fixedSize, isWhole, sizeNames, type TypeContext } from './types.ts';
 
 /**
  * The dimension variables a step uses.
@@ -14,35 +14,10 @@ export function collectDimVarsFor(
   defs: Map<string, Node>,
 ): string[] {
   const names = new Set<string>();
-  const collect = (node: Node | undefined) => {
+  const collect = (node: Node | undefined): void => {
     if (!node) return;
-    switch (node.k) {
-      case 'sym':
-        names.add(node.name);
-        return;
-      case 'op':
-      case 'call':
-        node.args.forEach(collect);
-        return;
-      case 'deriv':
-        collect(node.f);
-        node.wrt.forEach(collect);
-        return;
-      case 'expect':
-        node.args.forEach(collect);
-        return;
-      case 'bigop':
-        collect(node.lo ?? undefined);
-        collect(node.hi ?? undefined);
-        collect(node.body);
-        return;
-      case 'block':
-        node.rows.flat().forEach(collect);
-        return;
-      case 'raw':
-      case 'num':
-        return;
-    }
+    if (node.k === 'sym') names.add(node.name);
+    for (const child of childrenOf(node)) collect(child);
   };
   collect(lhs);
   collect(rhs);
@@ -74,7 +49,7 @@ export function collectDimVarsFor(
     }
     // a bare size symbol is a dimension variable too: a step that only
     // mentions n as a sum bound is an n-sized question
-    if (info.ty.t === 'scalar' && info.props.some((p) => p === 'size')) {
+    if (info.ty.t === 'scalar' && (isWhole(ctx, name) || info.props.some((p) => p === 'size'))) {
       const root = ctx.dims.find(name);
       if (ctx.pinned[root] === undefined && fixedSize(ctx, root) === undefined) roots.add(root);
     }
@@ -99,4 +74,20 @@ export function collectDimVarsFor(
     if (!out.includes(name) && !name.startsWith('#')) out.push(name);
   }
   return out;
+}
+
+/** Does the row use a size as a number, and not only as the end of a sum? */
+export function countsWithSize(ctx: TypeContext, nodes: Node[], defs: Map<string, Node>): boolean {
+  const seen = new Set<string>();
+  const visit = (node: Node): boolean => {
+    if (node.k === 'sym') {
+      if (isWhole(ctx, node.name)) return true;
+      const def = defs.get(node.name);
+      if (!def || seen.has(node.name)) return false;
+      seen.add(node.name);
+      return visit(def);
+    }
+    return node.k === 'bigop' ? visit(node.body) : childrenOf(node).some(visit);
+  };
+  return nodes.some(visit);
 }

@@ -16,7 +16,7 @@ import { collectDimVarsFor } from '../dims.ts';
 import { sizeSettings } from './plan.ts';
 import { settingKey } from './shared.ts';
 import Decimal from 'decimal.js';
-import { sampleFor } from './shared.ts';
+import { bindSample, sampleFor } from './shared.ts';
 import type { Val } from '../value.ts';
 import { rngFor } from '../prng.ts';
 import { Sampler } from '../sample.ts';
@@ -77,8 +77,7 @@ function sampleInstance<T>(
   env.sizes = new Map(setting);
   const sampled = sampleFor(ctx, step, defs, setting, sampler, new Set(), trial);
   if (sampled === 'unknown') return null;
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quad] of sampled.quad.entries()) env.quad.set(name, quad);
+  bindSample(env, sampled);
   return env;
 }
 

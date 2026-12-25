@@ -12,6 +12,12 @@ SAMOSA-Bench v0: the auditor's report card.
 
 - A function name was read as a variable when its argument had no parentheses, so `\log 6 = 3 \log 2`, `\exp[2x] = 2\exp[x]` and `\log|xy| = |x| \log|y|` came back as checkmarks, and `\sin^2 x + \cos^2 x = 1` as a cross. A known function always takes an argument now: a number, bars, square brackets, or the run of factors after it, with a chip when that run was a choice. `\sin^2 x`, `\log_2 x` and `\operatorname{tr}[A B]` are read; `\sin^{-1}` and an operator the engine does not know are questions.
 - `\lambda (A + B)` and `\sigma (a + b)` are products when the symbol was declared as a value. They were calls to an unknown function.
+- An indexed symbol under a sum was a constant unless its parent was declared, so `\sum_{i=1}^3 x_i = 3 x_i` and `\sum_i a_i b_i = \frac{1}{3} \sum_i a_i \sum_i b_i` were checkmarks. It is a family now: every member is an instance of its own, `x_{i+1}`, `x^{(i)}`, `\hat{y}_i`, `\alpha_i` and `A_i` included, and a member the row writes out, `x_1`, is that one. A sum over an indexed random variable is a question.
+- `\sum_{i=1}^3 x^i = 3 x^i` was a checkmark and `a^n a = a^{n+1}` a cross, because a letter in a superscript was part of the name. It is a power when the row uses the base as a value, and leaves a chip when that was a guess.
+- A size had a random value when it was used as a number, so `\sum_{i=1}^n i = \frac{n(n+1)}{2}` and `\operatorname{tr}(A A^{-1}) = n` were crosses. It is the size of the instance now, and a row that computes with a size is tried at twelve sizes instead of three.
+- In numeric mode the fourth symbol of a row and every one after it was always positive, so `a + b + c + \sqrt{x^2} = a + b + c + x` held.
+- `\sqrt{x}\sqrt{x} - x = 0` and `\sin \pi = 0` were crosses: the difference was measured against zero. It is measured against what was cancelled, and `\exp(-200) = 0` stays a cross.
+- `e` and `\pi` have their values in numeric mode. They were random, so `\log e = 1` was a cross.
 - The power and the index of a norm were dropped, so `\|x\|^3 = \|x\|` and `\|x\|_\Sigma^2 = x^\top x` held. Even powers are exact now, `\|x\|_1` and `\|x\|_\infty` are read for a vector, any other index is a question. `\|A\|_2^2` is the square of the spectral norm, not of the Frobenius norm.
 - `5! = 5`, `|A| = A`, `A \oslash B = A \odot B` and `x \ast y = xy` were checkmarks. A factorial of a number is the number, the bars around a matrix are its determinant (with a chip), `\circ` is the element wise product (with a chip), and `\oslash` and `\ast` are questions.
 - A `vmatrix` is a determinant, an empty cell is a zero (with a chip), a `0` in a block matrix takes the size of its block, and the sizes `n+1` and `1+n` are one size. Block matrix products and inverses check.
@@ -28,6 +34,10 @@ SAMOSA-Bench v0: the auditor's report card.
 
 ### Added
 
+- Powers with a symbol in them: `x^{n+1}`, `(1+x)^n`, `A^k`, `x^{-n}`, exact over whole exponents, and `x^{a+b}` for a positive x at 50 digits.
+- `\binom{n}{k}`, `n!`, `I_n`, and `n(n+1)` as a product.
+- A definition with an index is a family: after `c_i := 2 a_i`, `\sum_j c_j` uses it. A component of a defined symbol is read too, `y_i` after `y := A x`.
+- With `x_i: n` declared, `x_j`, `x_{i+1}` and `x_1` have its shape, with a chip.
 - `x \cdot y` is the inner product of two vectors, and `x \cdot A y` is x with A y.
 - `bench/` — SAMOSA-Bench, the measurement companion to the Cookbook and
   the ledger. 137 probes projected from the measured corpora (94 Cookbook

@@ -1,6 +1,7 @@
 import type { Dim, Dist, Prop, SymbolDecl } from './decl.ts';
 import type { Node, Span } from './ir.ts';
 import { canonicalizeSymbol, GREEK, toDisplay } from './notation.ts';
+import { indexedName } from './indices.ts';
 
 /**
  * Types, shapes and degree bounds.
@@ -146,6 +147,12 @@ export interface TypeContext {
   freshCount: number;
   /** the index variables bound by the enclosing sums */
   bound: Set<string>;
+  /** every index a sum of the derivation binds */
+  indices: Set<string>;
+  /** the names used as the end of a sum or as a whole exponent: they are sizes */
+  whole: Set<string>;
+  /** the range of the bound indices, while a degree is read */
+  ranges: Map<string, [number, number]>;
   /** the layout convention for gradients */
   layout: 'denominator' | 'numerator';
   /** dimension variables a declaration pins to one value, such as `n = 3` */
@@ -192,6 +199,9 @@ export function createContext(
     dimVars,
     freshCount: 0,
     bound: new Set(),
+    indices: new Set(),
+    whole: new Set(),
+    ranges: new Map(),
     layout,
     pinned,
     fixed: new Set(),
@@ -329,6 +339,7 @@ export function inferType(ctx: TypeContext, node: Node): Ty {
     case 'bigop': {
       const saved = new Set(ctx.bound);
       ctx.bound.add(node.idx);
+      ctx.indices.add(node.idx);
       const t = inferType(ctx, node.body);
       ctx.bound = saved;
       // a sum without an explicit range takes it from the shape of a
@@ -348,8 +359,11 @@ export function inferType(ctx: TypeContext, node: Node): Ty {
       }
       // the bounds are worth typing too: the size symbol they carry is
       // registered, and the dimension vars can be collected from it
-      if (node.lo) inferType(ctx, node.lo);
-      if (node.hi) inferType(ctx, node.hi);
+      for (const end of [node.lo, node.hi]) {
+        if (!end) continue;
+        inferType(ctx, end);
+        markWhole(ctx, end, true);
+      }
       return t;
     }
     case 'block': {
@@ -410,6 +424,29 @@ export function inferType(ctx: TypeContext, node: Node): Ty {
   }
 }
 
+/** Is this name a size, so that its value is the size of the instance? */
+export function isWhole(ctx: TypeContext, name: string): boolean {
+  return ctx.whole.has(name) || ctx.dimVars.includes(name);
+}
+
+/** Is this expression a whole number whatever is sampled: a size, an index, or arithmetic on them? */
+export function isWholeNode(ctx: TypeContext, node: Node): boolean {
+  if (node.k === 'num') return node.value.d === 1;
+  if (node.k === 'sym') return isWhole(ctx, node.name) || ctx.indices.has(node.name);
+  if (node.k !== 'op' || !['add', 'sub', 'neg', 'mul', 'dot', 'div'].includes(node.op)) return false;
+  return node.args.every((arg) => isWholeNode(ctx, arg));
+}
+
+/** Marks the sizes of a bound or of an exponent. */
+function markWhole(ctx: TypeContext, node: Node, declared: boolean): void {
+  if (node.k === 'sym') {
+    const info = ctx.symbols.get(node.name);
+    const size = info?.ty.t === 'scalar' && (declared || info.props.some((p) => p === 'size'));
+    if (size && !ctx.bound.has(node.name) && !ctx.defs.has(node.name)) ctx.whole.add(node.name);
+  }
+  if (node.k === 'op') for (const arg of node.args) markWhole(ctx, arg, declared);
+}
+
 /** A zero written in a block matrix is the zero block of whatever size fits. */
 export function isZeroCell(cell: Node): boolean {
   return cell.k === 'num' && cell.value.n === 0;
@@ -459,8 +496,7 @@ export function symbolType(ctx: TypeContext, name: string, span: Span): Ty {
   if (component) {
     // the parent is what the component IS: registering it here means the
     // sampler draws it, so components have something to be read from
-    const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(name);
-    if (m) symbolType(ctx, m[1], span);
+    symbolType(ctx, indexedName(name)!.base, span);
     ctx.symbols.set(name, {
       name,
       display: toDisplay(name),
@@ -471,6 +507,15 @@ export function symbolType(ctx: TypeContext, name: string, span: Span): Ty {
       assumption: component.assumption,
     });
     return component.ty;
+  }
+
+  const family = familyDecl(ctx, name);
+  if (family) {
+    const ty = declType(family, ctx.decls);
+    const assumption = `${toDisplay(name)} has the shape declared for ${toDisplay(family.name)}`;
+    ctx.symbols.set(name, { name, display: toDisplay(name), ty, props: family.props, source: 'inferred', guessed: false, assumption });
+    addNote(ctx, assumption, span);
+    return ty;
   }
 
   // the heuristics of F3
@@ -568,11 +613,10 @@ function inferIndexBound(
   const visit = (node: Node | undefined): void => {
     if (!node || answer) return;
     if (node.k === 'sym') {
-      const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(node.name);
-      if (!m) return;
-      const [, base, subText] = m;
-      const letters = subText.split('');
-      const pos = letters.indexOf(idx);
+      const parts = indexedName(node.name);
+      if (!parts) return;
+      const { base } = parts;
+      const pos = parts.indices.indexOf(idx);
       if (pos < 0) return;
       const decl = ctx.decls.get(base);
       const info = ctx.symbols.get(base);
@@ -625,19 +669,31 @@ function dimNode(d: Dim, span: Span): Node | null {
  * literal position, a letter is a bound index.
  */
 function componentOf(ctx: TypeContext, name: string): { ty: Ty; assumption: string } | null {
-  const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(name);
-  if (!m) return null;
-  const [, base, subText] = m;
+  const parts = indexedName(name);
+  if (!parts) return null;
+  const { base, indices } = parts;
   const decl = ctx.decls.get(base);
-  const info = ctx.symbols.get(base);
-  const ty = info?.ty ?? (decl ? declType(decl, ctx.decls) : undefined);
+  const def = ctx.defs.get(base);
+  const ty =
+    ctx.symbols.get(base)?.ty ?? (decl ? declType(decl, ctx.decls) : def ? symbolType(ctx, base, def.span) : undefined);
   if (!ty || ty.t !== 'mat') return null;
-  const letters = subText.split('');
-  if (letters.length === 1 && ty.c === 1) {
-    return { ty: { t: 'scalar' }, assumption: `${toDisplay(name)} is a component of ${toDisplay(base)}` };
-  }
-  if (letters.length === 2 && ty.c !== 1) {
-    return { ty: { t: 'scalar' }, assumption: `${toDisplay(name)} is a component of ${toDisplay(base)}` };
+  const count = ty.c !== 1 && indices.length === 1 && /^\d\d$/.test(indices[0]) ? 2 : indices.length;
+  if (count !== (ty.c === 1 ? 1 : 2)) return null;
+  return { ty: { t: 'scalar' }, assumption: `${toDisplay(name)} is a component of ${toDisplay(base)}` };
+}
+
+/**
+ * The declaration of a family: with `x_i: n`, the names x_j, x_{i+1} and x_1
+ * are members of it, and they have its shape.
+ */
+function familyDecl(ctx: TypeContext, name: string): SymbolDecl | null {
+  const parts = indexedName(name);
+  if (!parts) return null;
+  for (const [declared, decl] of ctx.decls) {
+    const pattern = indexedName(declared);
+    if (!pattern || decl.kind === 'random' || decl.kind === 'function') continue;
+    if (pattern.base !== parts.base || pattern.indices.length !== parts.indices.length) continue;
+    if (pattern.indices.every((expr) => /^[A-Za-z]$/.test(expr))) return decl;
   }
   return null;
 }
@@ -662,6 +718,13 @@ function guessType(ctx: TypeContext, name: string, base: string): Guess {
       assumption: 'I is the identity matrix',
     };
   }
+  // I_n and I_3 say their size
+  const sized = /^I_([a-zA-Z]|\d+)$/.exec(name);
+  if (sized && !ctx.bound.has(sized[1])) {
+    const d: Dim = /^\d/.test(sized[1]) ? Number(sized[1]) : { v: sized[1] };
+    if (typeof d !== 'number') ctx.whole.add(d.v);
+    return { ty: { t: 'mat', r: d, c: d }, props: ['ident'], assumption: `${toDisplay(name)} is the identity matrix of size ${sized[1]}` };
+  }
   if (base === '0' && !name.includes('_')) {
     return {
       ty: { t: 'mat', r: freshDim(ctx), c: freshDim(ctx) },
@@ -682,11 +745,12 @@ function guessType(ctx: TypeContext, name: string, base: string): Guess {
     }
   }
   // the dimension variables
+  if (isWhole(ctx, name)) return { ty: { t: 'scalar' }, props: ['size'], assumption: `${name} is a size` };
   if (/^[nmdkNTTP]$/.test(base) && !name.includes('_')) {
     return { ty: { t: 'scalar' }, props: ['size'], assumption: `${name} is a size` };
   }
   // the index variables
-  if (/^[ijk]$/.test(base) && ctx.bound.has(base)) {
+  if (ctx.bound.has(name)) {
     return { ty: { t: 'scalar' }, props: [], assumption: `${name} is an index` };
   }
 
@@ -799,6 +863,10 @@ function opType(ctx: TypeContext, node: Extract<Node, { k: 'op' }>): Ty {
     }
     case 'pow': {
       const a = args[0];
+      if (node.args[1]) markWhole(ctx, node.args[1], false);
+      if (isMatrix(a) && !isWideMatrix(a) && a.r !== a.c) {
+        ctx.errors.push({ message: 'a power of a vector is not read', span: node.span, kind: 'unknown-function' });
+      }
       return a;
     }
     case 'inv': {
@@ -955,6 +1023,10 @@ function callType(ctx: TypeContext, fn: string, args: Node[], span: Span): Ty {
     case 'norm1':
     case 'normInf':
       return { t: 'scalar' };
+    case 'factorial':
+    case 'binom':
+      for (const arg of args) markWhole(ctx, arg, true);
+      return { t: 'scalar' };
     case 'var': {
       // the variance of a vector is its covariance matrix
       const a = types[0];
@@ -1074,6 +1146,7 @@ export function degreeOf(
     case 'sym': {
       const def = defs?.get(node.name);
       if (def) return degreeOf(ctx, def, sizes, defs);
+      if (isWhole(ctx, node.name) || ctx.ranges.has(node.name)) return ZERO_DEG;
       const info = ctx.symbols.get(node.name);
       if (info && info.source !== 'inferred') {
         const deg = recipeDegree(ctx, node.name, info.props, sizes);
@@ -1105,8 +1178,15 @@ export function degreeOf(
         case 'div':
           return { n: args[0].n + args[1].d, d: args[0].d + args[1].n };
         case 'pow': {
-          const k = node.args[1]?.k === 'num' ? node.args[1].value.n : 2;
-          return { n: args[0].n * k, d: args[0].d * k };
+          const [lo, hi] = wholeRange(ctx, node.args[1], sizes);
+          // a negative power swaps the two degrees, so with both signs in
+          // the range each side takes the larger of the two
+          const up = Math.max(hi, 0);
+          const down = Math.max(-lo, 0);
+          return {
+            n: Math.max(args[0].n * up, args[0].d * down),
+            d: Math.max(args[0].d * up, args[0].n * down),
+          };
         }
         case 'inv': {
           const size = matrixSize(ctx, node.args[0], sizes);
@@ -1177,10 +1257,18 @@ export function degreeOf(
       return { n: 2 * body.n, d: 2 * body.d };
     }
     case 'bigop': {
-      const body = degreeOf(ctx, node.body, sizes, defs);
-      if (node.kind === 'sum') return body;
-      // a product of m factors of degree k has degree m k
       const m = bigopTerms(ctx, node, sizes);
+      const before = ctx.ranges.get(node.idx);
+      const first = node.lo ? wholeRange(ctx, node.lo, sizes)[0] : 1;
+      ctx.ranges.set(node.idx, [first, node.hi ? wholeRange(ctx, node.hi, sizes)[1] : first]);
+      const body = degreeOf(ctx, node.body, sizes, defs);
+      if (before) ctx.ranges.set(node.idx, before);
+      else ctx.ranges.delete(node.idx);
+      // terms over different denominators meet on the product of all of them
+      if (node.kind === 'sum') {
+        return body.d === 0 ? body : { n: body.n + Math.max(0, m - 1) * body.d, d: m * body.d };
+      }
+      // a product of m factors of degree k has degree m k
       return { n: m * body.n, d: m * body.d };
     }
     case 'block': {
@@ -1236,21 +1324,33 @@ const UNROLL_CAP = 1000;
  * can only come out too high, never too low.
  */
 function bigopTerms(ctx: TypeContext, node: Extract<Node, { k: 'bigop' }>, sizes: Map<string, number>): number {
-  const value = (b: Node | null, fallback: number): number | null => {
-    if (b === null) return fallback;
-    if (b.k === 'num' && b.value.d === 1) return b.value.n;
-    if (b.k === 'sym') {
-      if (sizes.has(b.name)) return sizes.get(b.name)!;
-      const root = ctx.dims.find(b.name);
-      if (ctx.pinned[root] !== undefined) return ctx.pinned[root];
-      if (sizes.has(root)) return sizes.get(root)!;
-    }
-    return null;
-  };
-  const lo = value(node.lo, 1);
-  const hi = value(node.hi, Number.NaN);
-  if (lo === null || hi === null || Number.isNaN(hi)) return UNROLL_CAP + 1;
-  return Math.max(0, hi - lo + 1);
+  if (!node.hi) return UNROLL_CAP + 1;
+  const first = node.lo ? wholeRange(ctx, node.lo, sizes)[0] : 1;
+  return Math.max(0, wholeRange(ctx, node.hi, sizes)[1] - first + 1);
+}
+
+/** The range a whole expression can take: an exponent, or the end of a sum. */
+function wholeRange(ctx: TypeContext, node: Node | undefined, sizes: Map<string, number>): [number, number] {
+  const unknown: [number, number] = [-UNROLL_CAP, UNROLL_CAP];
+  if (!node) return unknown;
+  if (node.k === 'num') return [node.value.n / node.value.d, node.value.n / node.value.d];
+  if (node.k === 'sym') {
+    const range = ctx.ranges.get(node.name);
+    if (range) return range;
+    if (!isWhole(ctx, node.name) && !sizes.has(node.name)) return unknown;
+    const size = dimSize(ctx, { v: node.name }, sizes);
+    return [size, size];
+  }
+  if (node.k !== 'op') return unknown;
+  const [a, b] = node.args.map((arg) => wholeRange(ctx, arg, sizes));
+  if (node.op === 'neg') return [-a[1], -a[0]];
+  if (node.op === 'add') return [a[0] + b[0], a[1] + b[1]];
+  if (node.op === 'sub') return [a[0] - b[1], a[1] - b[0]];
+  if (node.op === 'mul' || node.op === 'dot') {
+    const products = a.flatMap((x) => b.map((y) => x * y));
+    return [Math.min(...products), Math.max(...products)];
+  }
+  return unknown;
 }
 
 function dimSize(ctx: TypeContext, d: Dim, sizes: Map<string, number>): number {

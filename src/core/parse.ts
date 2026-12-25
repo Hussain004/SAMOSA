@@ -1,7 +1,8 @@
 import { renderTokens, tokenize, type Token } from './lex.ts';
 import { ACCENTS, GREEK, GLYPH_ACCENTS, toDisplay } from './notation.ts';
 import { rat, ratFromDecimal } from './rational.ts';
-import { ParseFailure, type Assertion, type Node, type Op, type ParsedRow, type Relation, type RowPart, type Span } from './ir.ts';
+import { indexedName } from './indices.ts';
+import { childrenOf, ParseFailure, type Assertion, type Node, type Op, type ParsedRow, type Relation, type RowPart, type Span } from './ir.ts';
 
 /**
  * The parser: a Pratt parser over the tokens produced by lex.ts.
@@ -25,6 +26,8 @@ export interface ParseOptions {
    * products, never a call to an unknown function A or x.
    */
   knownValues?: Set<string>;
+  /** the symbols the row writes without a script, so `x^n` next to x is a power */
+  bare?: Set<string>;
   /** the macros a source defines, by name without the backslash (review 5.6) */
   macros?: Map<string, Macro>;
 }
@@ -421,9 +424,22 @@ export class Parser {
   private looksLikeCall(name: string): boolean {
     if (this.isFnName(name)) return true;
     if (this.opts.knownFns?.has(name)) return true;
+    // n(n+1) and k(k-1): a size times arithmetic on sizes
+    if (/^[nmkijNMK]$/.test(name) && this.groupIsCounting()) return false;
     if (this.firstFactor) return true;
     const first = name[0];
     return first !== undefined && /[a-z]/.test(first);
+  }
+
+  /** Is the group ahead arithmetic on sizes and indices, such as (n+1)? */
+  private groupIsCounting(): boolean {
+    let text = '';
+    for (let i = this.pos + 1; i < this.tokens.length && this.tokens[i].type !== 'rparen'; i++) {
+      const t = this.tokens[i];
+      if (t.type === 'cmd') return false;
+      text += t.value;
+    }
+    return /^[nmkijNMK0-9+-]+$/.test(text) && /[0-9+-]/.test(text);
   }
 
   private isFnName(name: string): boolean {
@@ -545,7 +561,8 @@ export class Parser {
     let sub: string | null = null;
     let labelSup: string | null = null;
     let spanEnd = base.span.to;
-    const scripts: Array<{ kind: 'transpose' | 'dagger' | 'inverse' | 'inverseT' | 'sqrtm' | 'invSqrtm' | 'power'; text?: string; to: number }> = [];
+    const scripts: Array<{ kind: 'transpose' | 'dagger' | 'inverse' | 'inverseT' | 'sqrtm' | 'invSqrtm' | 'power'; text?: string; exponent?: Node; note?: string; to: number }> = [];
+    let note: string | undefined;
 
     // the scripts may come in either order, so P^\kappa_{B_R} works
     for (;;) {
@@ -562,7 +579,12 @@ export class Parser {
         const classified = classifySuperscript(sup.text);
         spanEnd = sup.span.to;
         if (classified.kind === 'label') {
-          labelSup = sup.text;
+          const read = labelSup === null ? this.readExponent(sup, this.scriptedName(accents, baseLatex, sub)) : null;
+          if (read?.exponent) scripts.push({ kind: 'power', exponent: read.exponent, note: read.note, to: sup.span.to });
+          else {
+            labelSup = sup.text;
+            note = read?.note;
+          }
           continue;
         }
         scripts.push({
@@ -585,6 +607,7 @@ export class Parser {
         from: node.span.from,
         to: spanEnd,
       });
+      if (note) node.note = note;
     }
 
     for (const script of scripts) {
@@ -601,11 +624,51 @@ export class Parser {
         node = { k: 'op', op: 'sqrtm', args: [node], span };
       } else if (script.kind === 'invSqrtm') {
         node = { k: 'op', op: 'inv', args: [{ k: 'op', op: 'sqrtm', args: [node], span }], span };
+      } else if (script.exponent) {
+        node = { k: 'op', op: 'pow', args: [node, script.exponent], span };
+        if (script.note) node.note = script.note;
       } else {
         node = makePower(node, powerValue(script.text ?? '2'), { from: node.span.from, to: script.to }, span);
       }
     }
     return node;
+  }
+
+  private scriptedName(accents: string[], base: string, sub: string | null): string {
+    const node = this.makeSym(accents, base, sub, null, { from: 0, to: 0 });
+    return node.k === 'sym' ? node.name : '';
+  }
+
+  /**
+   * A superscript that may be an exponent: `x^n`, `a^{k+1}`, `(1+x)^i`.
+   *
+   * A star, a word, a parenthesised index and a capital word are labels, and
+   * the answer is null. Anything on a base that is a value of the row is an
+   * exponent. What is left, the `x^n` of a row that never writes x by itself,
+   * is a label or the n-th x, and says so.
+   */
+  private readExponent(sup: { text: string; tokens: Token[] }, base: string | null): { exponent?: Node; note?: string } | null {
+    const text = sup.text.replace(/\s+/g, '');
+    if (/^\(.*\)$|[+\-*]$|[,|'=<>]|[A-Za-z]{3,}(?<!\\[A-Za-z]+)/.test(text)) return null;
+    if (/\\(star|ast|prime|circ|infty|perp|pi|mathrm|text|mathsf|mathbf|mathit|mathcal|rm|operatorname)\b/.test(text)) return null;
+    let exponent: Node;
+    try {
+      const inner = new Parser(sup.tokens, '', this.opts);
+      exponent = inner.parseExpression();
+      if (inner.pos < sup.tokens.length && inner.kind() !== 'eof') return null;
+    } catch {
+      return null;
+    }
+    if (hasRaw(exponent)) return null;
+    if (base === null) return { exponent };
+    if (this.isDeclared(`${base}^${sup.text}`)) return null;
+    const names = [base, indexedName(base)?.base ?? base];
+    if (names.some((name) => this.isDeclared(name))) return { exponent };
+    const shown = `${toDisplay(base)}^${toDisplay(text)}`;
+    const counting = /[0-9+\-*/]/.test(text) || /^[nmkijNMK]$/.test(text);
+    if (names.some((name) => this.opts.bare?.has(name)) && counting) return { exponent, note: `${shown} is read as a power` };
+    if (!counting) return null;
+    return { note: `${shown} is read as a name, not as a power; declare ${toDisplay(base)} to read it as a power` };
   }
 
   // ------------------------------------------------------------ expressions
@@ -817,6 +880,9 @@ export class Parser {
           node = { k: 'op', op: 'inv', args: [root], span: { from: node.span.from, to: sup.span.to } };
         } else if (classified.kind === 'power') {
           node = makePower(node, powerValue(classified.powerText), sup.span, { from: node.span.from, to: sup.span.to });
+        } else if (this.readExponent(sup, null)?.exponent) {
+          const exponent = this.readExponent(sup, null)!.exponent!;
+          node = { k: 'op', op: 'pow', args: [node, exponent], span: { from: node.span.from, to: sup.span.to } };
         } else {
           node = {
             k: 'raw',
@@ -857,7 +923,7 @@ export class Parser {
           for (let i = 2; i <= node.value.n; i++) value *= i;
           node = { k: 'num', value: rat(value), span };
         } else {
-          node = { k: 'raw', text: 'the factorial of an expression is not read', span };
+          node = { k: 'call', fn: 'factorial', args: [node], span };
         }
         continue;
       }
@@ -1321,6 +1387,14 @@ export class Parser {
     const name = t.value;
 
     switch (name) {
+      case 'binom':
+      case 'dbinom':
+      case 'tbinom': {
+        this.pos++;
+        const { num, den } = this.readFractionParts();
+        const args = [num, den].map(({ text }) => new Parser(tokenize(text), text, this.opts).parseExpression());
+        return { k: 'call', fn: 'binom', args, span: { from: t.from, to: den.span.to } };
+      }
       case 'frac':
       case 'dfrac':
       case 'tfrac': {
@@ -2473,6 +2547,23 @@ function clauseSplits(tokens: Token[]): Array<{ start: number; end: number }> {
  * (A = B => C = D) or two claims separated by a comma. Each of those becomes
  * one or more RowParts.
  */
+/** The symbols a row writes with no script on them. */
+function bareSymbols(tokens: Token[]): Set<string> {
+  const out = new Set<string>();
+  tokens.forEach((t, i) => {
+    const scripted = tokens[i + 1]?.type === 'sup' || tokens[i + 1]?.type === 'sub';
+    if (t.type === 'cmd' && !scripted) out.add(`\\${t.value}`);
+    // in a run of letters the script belongs to the last one
+    if (t.type === 'ident') for (const letter of scripted ? t.value.slice(0, -1) : t.value) out.add(letter);
+  });
+  return out;
+}
+
+/** Is there anything in this expression the parser left unread? */
+function hasRaw(node: Node): boolean {
+  return node.k === 'raw' || childrenOf(node).some(hasRaw);
+}
+
 export function parseRow(
   _src: string,
   rowText: string,
@@ -2503,6 +2594,7 @@ export function parseRow(
   const annotation = extractAnnotation(tokens);
   tokens = stripAnnotation(tokens);
   tokens = blankAlignmentMarkers(tokens);
+  opts.bare = bareSymbols(tokens);
   const rels = findRelations(tokens);
 
   if (rels.length === 0) {

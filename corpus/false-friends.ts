@@ -77,4 +77,10 @@ export const FALSE_FRIENDS: Array<FalseFriend> = [
   { name: 'the determinant of a scaled matrix, in bars', src: String.raw`|2 A| = 2 |A|`, decls: 'A: n×n', caught: true },
   { name: 'the Hadamard product written as a circle is not the matrix product', src: String.raw`A \circ B = A B`, decls: 'A, B: n×n', caught: true },
   { name: 'the off diagonal block of a triangular inverse has a sign', src: String.raw`\begin{pmatrix} A & B \\ 0 & D \end{pmatrix}^{-1} = \begin{pmatrix} A^{-1} & A^{-1} B D^{-1} \\ 0 & D^{-1} \end{pmatrix}`, decls: 'A: n×n; D: m×m; B: n×m', caught: true },
+  { name: 'the sum of a family is not three times one member', src: String.raw`\sum_{i=1}^{3} x_i = 3 x_i`, caught: true },
+  { name: 'the sum of the products is not the product of the sums, over three', src: String.raw`\sum_{i=1}^{3} a_i b_i = \frac{1}{3} \sum_{i=1}^{3} a_i \sum_{i=1}^{3} b_i`, caught: true },
+  { name: 'the powers under a sum are different powers', src: String.raw`\sum_{i=1}^{3} x^i = 3 x^i`, decls: 'x: scalar', caught: true },
+  { name: 'a formula for the sum of squares that is right at n = 2, 3 and 4', src: String.raw`\sum_{i=1}^{n} i^2 = \frac{7 n^2 - 17 n + 16}{2}`, caught: true },
+  { name: 'the power of a sum is not the sum of the powers', src: String.raw`(x + y)^n = x^n + y^n`, decls: 'x, y: scalar', caught: true },
+  { name: 'a square root of a square keeps no sign, the fourth symbol included', src: String.raw`a + b + c + \sqrt{x^2} = a + b + c + x`, decls: 'a, b, c, x: scalar', caught: true },
 ];

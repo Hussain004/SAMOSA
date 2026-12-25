@@ -127,3 +127,25 @@ export class ParseFailure extends Error {
     this.span = span;
   }
 }
+
+/** The nodes directly below a node, in reading order. */
+export function childrenOf(node: Node): Node[] {
+  switch (node.k) {
+    case 'op':
+    case 'call':
+    case 'expect':
+      return node.args;
+    case 'deriv':
+      return [node.f, ...node.wrt];
+    case 'bigop':
+      return [node.lo, node.hi, node.body].filter((n) => n !== null);
+    case 'block':
+      return node.rows.flat();
+    case 'piecewise':
+      return node.cases.flatMap(({ condition, value }) => (condition ? [value, condition] : [value]));
+    case 'cond':
+      return [node.lhs, node.rhs];
+    default:
+      return [];
+  }
+}

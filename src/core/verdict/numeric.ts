@@ -7,15 +7,18 @@ import { F64Field } from '../fields/f64.ts';
 import { DecField } from '../fields/dec.ts';
 import { type TypeContext } from '../types.ts';
 import type { Node } from '../ir.ts';
+import { countsWithSize } from '../dims.ts';
 import { Sampler } from '../sample.ts';
 import { rngFor, type Rng } from '../prng.ts';
-import { makeEnv } from '../evaluate.ts';
+import { evalNode, makeEnv, type EvalEnv } from '../evaluate.ts';
 import type { Val } from '../value.ts';
 import {
   collectDimVars,
   collectAssumptions,
   freeVariables,
   sampleFor,
+  bindSample,
+  stepNodes,
   settingKey,
 } from './shared.ts';
 import { sizeSettings } from './plan.ts';
@@ -39,7 +42,7 @@ export function checkNumeric(
   card: GuaranteeCard,
 ): StepResult {
   const dimVars = collectDimVars(ctx, step, defs);
-  const settings = sizeSettings(dimVars);
+  const settings = sizeSettings(dimVars, countsWithSize(ctx, stepNodes(step), defs));
   const sizes: Record<string, number>[] = [];
   const assumptions = collectAssumptions(ctx, step);
   let f64Max = 0;
@@ -244,8 +247,7 @@ export function numericAbsDelta<T>(
   const free = freeVariables(step);
   const sampled = sampleFor(ctx, step, defs, setting, sampler, free, trial);
   if (sampled === 'unknown') return null;
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
 
   const sides = evaluateSides(field, step.lhs!, step.rhs!, env, sampler);
   if (sides.kind === 'unknown') {
@@ -282,8 +284,7 @@ export function numericDelta<T>(
   const free = freeVariables(step);
   const sampled = sampleFor(ctx, step, defs, setting, sampler, free, trial);
   if (sampled === 'unknown') return null;
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
 
   const sides = evaluateSides(field, step.lhs!, step.rhs!, env, sampler);
   if (sides.kind === 'unknown') {
@@ -296,12 +297,73 @@ export function numericDelta<T>(
     return 'domain';
   }
   if (sides.kind === 'equal') return { delta: 0 };
-  const delta = relativeDelta(field, sides.lhs, sides.rhs);
+  let delta = relativeDelta(field, sides.lhs, sides.rhs);
+  // Against a zero, or after a cancellation, the size of the two sides says
+  // nothing about the rounding: x - x + 1e-50 is not a difference. The scale
+  // is then the size of what was cancelled.
+  if (delta > 1e-40) {
+    const scale = Math.max(...[step.lhs!, step.rhs!].map((node) => roundingScale(field, node, env)));
+    const plain = Math.max(largest(field, sides.lhs), largest(field, sides.rhs));
+    if (scale > plain) delta = Number.isFinite(delta) ? (delta * plain) / scale : delta;
+  }
   // A NaN or an infinity is not a delta: the step was not defined, or the
   // two sides have incomparable shapes. Both are domain (review 3.4).
   return Number.isFinite(delta) ? { delta } : 'domain';
 }
 
+
+/** The largest entry of a value, in absolute value. */
+function largest<T>(field: Field<T>, val: Val<T>): number {
+  const entries = val.k === 's' ? [val.v] : val.m.d;
+  return entries.reduce((acc, x) => Math.max(acc, Math.abs(field.toNumber(x))), 0);
+}
+
+/**
+ * The scale of the rounding error of an expression.
+ *
+ * The error of a value is about this scale times the precision: a sum loses
+ * what its largest term loses, a product multiplies, and a sine loses what
+ * its argument loses. For an expression without a cancellation it is the
+ * size of the value itself, so nothing small is ever excused as rounding:
+ * exp(-200) = 0 stays wrong.
+ */
+function roundingScale<T>(field: Field<T>, node: Node, env: EvalEnv<T>): number {
+  try {
+    const own = largest(field, evalNode(field, node, env));
+    if (node.k !== 'op' && node.k !== 'call') return own;
+    const [a = 0, b = 0] = node.args.map((arg) => roundingScale(field, arg, env));
+    const size = (i: number) => largest(field, evalNode(field, node.args[i], env));
+    const kind = node.k === 'op' ? node.op : node.fn;
+    switch (kind) {
+      case 'add':
+      case 'sub':
+        return Math.max(own, a, b);
+      case 'neg':
+      case 'T':
+      case 'tr':
+        return Math.max(own, a);
+      case 'mul':
+      case 'dot':
+      case 'inner':
+        return Math.max(own, a * b);
+      case 'div':
+        return Math.max(own, (a / size(1)) * Math.max(1, b / size(1)));
+      case 'sin':
+      case 'cos':
+      case 'tan':
+        return Math.max(own, a);
+      case 'log':
+      case 'ln':
+        return Math.max(own, a / size(0));
+      case 'exp':
+        return own * Math.max(1, a);
+      default:
+        return own;
+    }
+  } catch {
+    return 0;
+  }
+}
 
 export function relativeDelta<T>(field: Field<T>, a: Val<T>, b: Val<T>): number {
   const flat = (v: Val<T>): number[] => (v.k === 's' ? [field.toNumber(v.v)] : v.m.d.map((x) => field.toNumber(x)));

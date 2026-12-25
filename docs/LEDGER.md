@@ -2,7 +2,7 @@
 
 The plausible-but-false identities, and the checkmarks SAMOSA had not earned.
 
-## The 54 friends nobody wants
+## The 60 friends nobody wants
 
 These are the mistakes people actually write. None of them may ever come
 back ok: the structures test holds the engine to this list on every commit,
@@ -65,6 +65,12 @@ is missing, the step is unchecked, which is honest, never a checkmark.
 | the determinant of a scaled matrix, in bars | `\|2 A\| = 2 \|A\|` |
 | the Hadamard product written as a circle is not the matrix product | `A \circ B = A B` |
 | the off diagonal block of a triangular inverse has a sign | `\begin{pmatrix} A & B \\ 0 & D \end{pmatrix}^{-1} = \begin{pmatrix} A^{-1} & A^{-1} B D^{-1} \\ 0 & D^{-1} \end{pmatrix}` |
+| the sum of a family is not three times one member | `\sum_{i=1}^{3} x_i = 3 x_i` |
+| the sum of the products is not the product of the sums, over three | `\sum_{i=1}^{3} a_i b_i = \frac{1}{3} \sum_{i=1}^{3} a_i \sum_{i=1}^{3} b_i` |
+| the powers under a sum are different powers | `\sum_{i=1}^{3} x^i = 3 x^i` |
+| a formula for the sum of squares that is right at n = 2, 3 and 4 | `\sum_{i=1}^{n} i^2 = \frac{7 n^2 - 17 n + 16}{2}` |
+| the power of a sum is not the sum of the powers | `(x + y)^n = x^n + y^n` |
+| a square root of a square keeps no sign, the fourth symbol included | `a + b + c + \sqrt{x^2} = a + b + c + x` |
 
 ## The dated list of false checkmarks found and fixed
 
@@ -112,6 +118,24 @@ list cannot silently grow stale.
 **operators read as their neighbours.**
 
 > `5! = 5`, `|A| = A`, `A \oslash B = A \odot B` and `x \ast y = xy` were checkmarks.
+
+### 2026-12-25 — unreleased
+
+**an indexed symbol taken for a constant.**
+
+> An indexed symbol under a sum was a constant unless its parent was declared, so `\sum_{i=1}^3 x_i = 3 x_i` and `\sum_i a_i b_i = \frac{1}{3} \sum_i a_i \sum_i b_i` were checkmarks.
+
+### 2026-12-25 — unreleased
+
+**a power under a sum read as a name.**
+
+> `\sum_{i=1}^3 x^i = 3 x^i` was a checkmark
+
+### 2026-12-25 — unreleased
+
+**the fourth symbol was always positive.**
+
+> In numeric mode the fourth symbol of a row and every one after it was always positive, so `a + b + c + \sqrt{x^2} = a + b + c + x` held.
 
 
 ## The method

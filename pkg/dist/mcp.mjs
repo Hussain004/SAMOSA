@@ -601,6 +601,68 @@ function ratFromDecimal(text) {
   return rat(Number(whole) * den + Number(frac), den);
 }
 
+// src/core/indices.ts
+var WORDS = /^(min|lim|sim|init|is|it)$/;
+function indexList(text) {
+  const out = [];
+  for (const part of text.split(/[,|]/)) {
+    if (/^\d+$/.test(part) || /[+-]/.test(part)) out.push(part);
+    else if (/^[A-Za-z]{3,}$/.test(part) && !/^[i-np-t]+$/.test(part)) return [];
+    else if (WORDS.test(part)) return [];
+    else out.push(...part);
+  }
+  return out;
+}
+var cache = /* @__PURE__ */ new Map();
+function indexedName(name) {
+  let found = cache.get(name);
+  if (found === void 0) {
+    found = split(name);
+    cache.set(name, found);
+  }
+  return found;
+}
+function split(name) {
+  const m = /^(.+?)(?:_([^^]+))?(?:\^(.+))?$/.exec(name);
+  if (!m) return null;
+  let base2 = m[1];
+  const indices = [];
+  const isIndex = (text) => /^[A-Za-z0-9+\-,|]+$/.test(text) && /[A-Za-z0-9]$/.test(text);
+  if (m[2] !== void 0) {
+    if (isIndex(m[2])) indices.push(...indexList(m[2]));
+    if (!indices.length) base2 += `_${m[2]}`;
+  }
+  if (m[3] !== void 0) {
+    const inner2 = m[3].replace(/^\((.*)\)$/, "$1");
+    const list = isIndex(inner2) ? indexList(inner2) : [];
+    if (list.length) {
+      indices.push(...list);
+      base2 += "^";
+    } else base2 += `^${m[3]}`;
+  }
+  return indices.length ? { base: base2, indices } : null;
+}
+function indexValue(expr, valueOf) {
+  if (!/^([+-]?(\d+[A-Za-z]?|[A-Za-z]))+$/.test(expr)) return null;
+  let total = 0;
+  for (const [, sign2, digits, letter] of expr.matchAll(/([+-]?)(\d*)([A-Za-z]?)/g)) {
+    if (!digits && !letter) continue;
+    const value = letter ? valueOf(letter) : 1;
+    if (value === void 0) return null;
+    total += (sign2 === "-" ? -1 : 1) * (digits ? Number(digits) : 1) * value;
+  }
+  return total;
+}
+function mentionsIndex(name, isBound) {
+  const parts = indexedName(name);
+  return parts !== null && parts.indices.some((expr) => [...expr].some((ch) => /[A-Za-z]/.test(ch) && isBound(ch)));
+}
+function memberName(name, valueOf) {
+  const parts = indexedName(name);
+  if (!parts) return name;
+  return `${parts.base}_${parts.indices.map((expr) => indexValue(expr, valueOf) ?? expr).join(",")}`;
+}
+
 // src/core/ir.ts
 var ParseFailure = class extends Error {
   span;
@@ -609,6 +671,26 @@ var ParseFailure = class extends Error {
     this.span = span;
   }
 };
+function childrenOf(node) {
+  switch (node.k) {
+    case "op":
+    case "call":
+    case "expect":
+      return node.args;
+    case "deriv":
+      return [node.f, ...node.wrt];
+    case "bigop":
+      return [node.lo, node.hi, node.body].filter((n) => n !== null);
+    case "block":
+      return node.rows.flat();
+    case "piecewise":
+      return node.cases.flatMap(({ condition, value }) => condition ? [value, condition] : [value]);
+    case "cond":
+      return [node.lhs, node.rhs];
+    default:
+      return [];
+  }
+}
 
 // src/core/parse.ts
 function readGroupText(text, i2) {
@@ -960,9 +1042,20 @@ var Parser = class _Parser {
   looksLikeCall(name) {
     if (this.isFnName(name)) return true;
     if (this.opts.knownFns?.has(name)) return true;
+    if (/^[nmkijNMK]$/.test(name) && this.groupIsCounting()) return false;
     if (this.firstFactor) return true;
     const first = name[0];
     return first !== void 0 && /[a-z]/.test(first);
+  }
+  /** Is the group ahead arithmetic on sizes and indices, such as (n+1)? */
+  groupIsCounting() {
+    let text = "";
+    for (let i2 = this.pos + 1; i2 < this.tokens.length && this.tokens[i2].type !== "rparen"; i2++) {
+      const t = this.tokens[i2];
+      if (t.type === "cmd") return false;
+      text += t.value;
+    }
+    return /^[nmkijNMK0-9+-]+$/.test(text) && /[0-9+-]/.test(text);
   }
   isFnName(name) {
     if (this.opts.knownFns?.has(name)) return true;
@@ -1075,6 +1168,7 @@ var Parser = class _Parser {
     let labelSup = null;
     let spanEnd = base2.span.to;
     const scripts = [];
+    let note;
     for (; ; ) {
       if (this.kind() === "sub" && sub2 === null) {
         this.pos++;
@@ -1089,7 +1183,12 @@ var Parser = class _Parser {
         const classified = classifySuperscript(sup.text);
         spanEnd = sup.span.to;
         if (classified.kind === "label") {
-          labelSup = sup.text;
+          const read = labelSup === null ? this.readExponent(sup, this.scriptedName(accents, baseLatex, sub2)) : null;
+          if (read?.exponent) scripts.push({ kind: "power", exponent: read.exponent, note: read.note, to: sup.span.to });
+          else {
+            labelSup = sup.text;
+            note = read?.note;
+          }
           continue;
         }
         scripts.push({
@@ -1107,6 +1206,7 @@ var Parser = class _Parser {
         from: node.span.from,
         to: spanEnd
       });
+      if (note) node.note = note;
     }
     for (const script of scripts) {
       const span = { from: node.span.from, to: script.to };
@@ -1122,11 +1222,49 @@ var Parser = class _Parser {
         node = { k: "op", op: "sqrtm", args: [node], span };
       } else if (script.kind === "invSqrtm") {
         node = { k: "op", op: "inv", args: [{ k: "op", op: "sqrtm", args: [node], span }], span };
+      } else if (script.exponent) {
+        node = { k: "op", op: "pow", args: [node, script.exponent], span };
+        if (script.note) node.note = script.note;
       } else {
         node = makePower(node, powerValue(script.text ?? "2"), { from: node.span.from, to: script.to }, span);
       }
     }
     return node;
+  }
+  scriptedName(accents, base2, sub2) {
+    const node = this.makeSym(accents, base2, sub2, null, { from: 0, to: 0 });
+    return node.k === "sym" ? node.name : "";
+  }
+  /**
+   * A superscript that may be an exponent: `x^n`, `a^{k+1}`, `(1+x)^i`.
+   *
+   * A star, a word, a parenthesised index and a capital word are labels, and
+   * the answer is null. Anything on a base that is a value of the row is an
+   * exponent. What is left, the `x^n` of a row that never writes x by itself,
+   * is a label or the n-th x, and says so.
+   */
+  readExponent(sup, base2) {
+    const text = sup.text.replace(/\s+/g, "");
+    if (/^\(.*\)$|[+\-*]$|[,|'=<>]|[A-Za-z]{3,}(?<!\\[A-Za-z]+)/.test(text)) return null;
+    if (/\\(star|ast|prime|circ|infty|perp|pi|mathrm|text|mathsf|mathbf|mathit|mathcal|rm|operatorname)\b/.test(text)) return null;
+    let exponent;
+    try {
+      const inner2 = new _Parser(sup.tokens, "", this.opts);
+      exponent = inner2.parseExpression();
+      if (inner2.pos < sup.tokens.length && inner2.kind() !== "eof") return null;
+    } catch {
+      return null;
+    }
+    if (hasRaw(exponent)) return null;
+    if (base2 === null) return { exponent };
+    if (this.isDeclared(`${base2}^${sup.text}`)) return null;
+    const names = [base2, indexedName(base2)?.base ?? base2];
+    if (names.some((name) => this.isDeclared(name))) return { exponent };
+    const shown = `${toDisplay(base2)}^${toDisplay(text)}`;
+    const counting2 = /[0-9+\-*/]/.test(text) || /^[nmkijNMK]$/.test(text);
+    if (names.some((name) => this.opts.bare?.has(name)) && counting2) return { exponent, note: `${shown} is read as a power` };
+    if (!counting2) return null;
+    return { note: `${shown} is read as a name, not as a power; declare ${toDisplay(base2)} to read it as a power` };
   }
   // ------------------------------------------------------------ expressions
   /** Parses a full expression at the lowest precedence level. */
@@ -1305,6 +1443,9 @@ var Parser = class _Parser {
           node = { k: "op", op: "inv", args: [root], span: { from: node.span.from, to: sup.span.to } };
         } else if (classified.kind === "power") {
           node = makePower(node, powerValue(classified.powerText), sup.span, { from: node.span.from, to: sup.span.to });
+        } else if (this.readExponent(sup, null)?.exponent) {
+          const exponent = this.readExponent(sup, null).exponent;
+          node = { k: "op", op: "pow", args: [node, exponent], span: { from: node.span.from, to: sup.span.to } };
         } else {
           node = {
             k: "raw",
@@ -1341,7 +1482,7 @@ var Parser = class _Parser {
           for (let i2 = 2; i2 <= node.value.n; i2++) value *= i2;
           node = { k: "num", value: rat(value), span };
         } else {
-          node = { k: "raw", text: "the factorial of an expression is not read", span };
+          node = { k: "call", fn: "factorial", args: [node], span };
         }
         continue;
       }
@@ -1382,16 +1523,16 @@ var Parser = class _Parser {
         }
         const sym = this.makeSym([], t.value, null, null, { from: t.from, to: t.to });
         const scripted = this.applyScripts(sym, [], t.value);
-        const power = scripted.k === "op" && scripted.op === "pow" && scripted.args[0]?.k === "sym" ? scripted : null;
-        const scriptedName = scripted.k === "sym" ? scripted.name : power?.args[0]?.k === "sym" ? power.args[0].name : "";
+        const power2 = scripted.k === "op" && scripted.op === "pow" && scripted.args[0]?.k === "sym" ? scripted : null;
+        const scriptedName = scripted.k === "sym" ? scripted.name : power2?.args[0]?.k === "sym" ? power2.args[0].name : "";
         const fIsFn = this.opts.knownFns?.has(scriptedName);
-        if (this.kind() === "lparen" && (scripted.k === "sym" || power) && (!this.opts.knownValues?.has(scriptedName) || fIsFn) && this.looksLikeCall(t.value)) {
+        if (this.kind() === "lparen" && (scripted.k === "sym" || power2) && (!this.opts.knownValues?.has(scriptedName) || fIsFn) && this.looksLikeCall(t.value)) {
           const wasDivergence = this.inDivergence;
           this.inDivergence = DIVERGENCES.has(plainName(t.value));
           const { args, unknown } = this.parseArgs();
           this.inDivergence = wasDivergence;
           const call = this.makeCall(t.value, t.from, args, unknown);
-          const exponent = power?.args[1];
+          const exponent = power2?.args[1];
           if (!exponent) return call;
           return { k: "op", op: "pow", args: [call, exponent], span: { from: call.span.from, to: call.span.to } };
         }
@@ -1682,17 +1823,17 @@ var Parser = class _Parser {
    */
   parseFunction(fn, from) {
     const raw = (text) => ({ k: "raw", text, span: { from, to: this.tokens[this.pos - 1]?.to ?? from } });
-    let power = null;
+    let power2 = null;
     let base2 = null;
     while (this.kind() === "sup" || this.kind() === "sub") {
       if (this.kind() === "sup") {
         this.pos++;
         const sup = this.readSuperscript();
         const kind = classifySuperscript(sup.text);
-        if (power || kind.kind !== "power" || !/^\d+$/.test(kind.powerText)) {
+        if (power2 || kind.kind !== "power" || !/^\d+$/.test(kind.powerText)) {
           return raw(`the superscript of \\${fn} is not read; put it on the argument or on the whole call`);
         }
-        power = { value: powerValue(kind.powerText), span: sup.span };
+        power2 = { value: powerValue(kind.powerText), span: sup.span };
       } else {
         this.pos++;
         const sub2 = this.readSubscript();
@@ -1723,7 +1864,7 @@ var Parser = class _Parser {
       const denominator = { k: "call", fn: "log", args: [base2], span: base2.span };
       call = { k: "op", op: "div", args: [call, denominator], span: call.span };
     }
-    if (power) call = makePower(call, power.value, power.span, call.span);
+    if (power2) call = makePower(call, power2.value, power2.span, call.span);
     return note ? { ...call, note } : call;
   }
   /** What ends the unbracketed argument of a function: a bracket, or another operator. */
@@ -1737,6 +1878,14 @@ var Parser = class _Parser {
     const t = this.cur;
     const name = t.value;
     switch (name) {
+      case "binom":
+      case "dbinom":
+      case "tbinom": {
+        this.pos++;
+        const { num, den } = this.readFractionParts();
+        const args = [num, den].map(({ text }) => new _Parser(tokenize(text), text, this.opts).parseExpression());
+        return { k: "call", fn: "binom", args, span: { from: t.from, to: den.span.to } };
+      }
       case "frac":
       case "dfrac":
       case "tfrac": {
@@ -1905,16 +2054,16 @@ var Parser = class _Parser {
       this.pos++;
       const sym = this.makeSym([], `\\${name}`, null, null, { from: t.from, to: t.to });
       const scripted = this.applyScripts(sym, [], `\\${name}`);
-      const power = scripted.k === "op" && scripted.op === "pow" && scripted.args[0]?.k === "sym" ? scripted : null;
+      const power2 = scripted.k === "op" && scripted.op === "pow" && scripted.args[0]?.k === "sym" ? scripted : null;
       const scriptedName = scripted.k === "sym" ? scripted.name : `\\${name}`;
       const factor = !this.opts.knownFns?.has(scriptedName) && (this.isDeclared(scriptedName) || COEFFICIENTS.has(name) && !this.groupHasSeparator());
       if (factor && this.kind() === "lparen" && !this.isDeclared(scriptedName)) {
         return { ...scripted, note: `\\${name}(...) is read as a product; declare \\${name} as a function if it is one` };
       }
-      if (this.kind() === "lparen" && !factor && (scripted.k === "sym" || power)) {
+      if (this.kind() === "lparen" && !factor && (scripted.k === "sym" || power2)) {
         const { args, unknown } = this.parseArgs();
         const call = this.makeCall(`\\${name}`, t.from, args, unknown);
-        const exponent = power?.args[1];
+        const exponent = power2?.args[1];
         if (!exponent) return call;
         return { k: "op", op: "pow", args: [call, exponent], span: { from: call.span.from, to: call.span.to } };
       }
@@ -2694,12 +2843,24 @@ function clauseSplits(tokens) {
   if (!splits.length) return [];
   const clauses = [];
   let from = 0;
-  for (const split of splits) {
-    clauses.push({ start: from, end: split });
-    from = split + 1;
+  for (const split2 of splits) {
+    clauses.push({ start: from, end: split2 });
+    from = split2 + 1;
   }
   clauses.push({ start: from, end: tokens.length });
   return clauses;
+}
+function bareSymbols(tokens) {
+  const out = /* @__PURE__ */ new Set();
+  tokens.forEach((t, i2) => {
+    const scripted = tokens[i2 + 1]?.type === "sup" || tokens[i2 + 1]?.type === "sub";
+    if (t.type === "cmd" && !scripted) out.add(`\\${t.value}`);
+    if (t.type === "ident") for (const letter of scripted ? t.value.slice(0, -1) : t.value) out.add(letter);
+  });
+  return out;
+}
+function hasRaw(node) {
+  return node.k === "raw" || childrenOf(node).some(hasRaw);
 }
 function parseRow(_src, rowText, offset, index, knownFns, macros, knownValues) {
   const opts = { knownFns, macros, knownValues };
@@ -2718,6 +2879,7 @@ function parseRow(_src, rowText, offset, index, knownFns, macros, knownValues) {
   const annotation = extractAnnotation(tokens);
   tokens = stripAnnotation(tokens);
   tokens = blankAlignmentMarkers(tokens);
+  opts.bare = bareSymbols(tokens);
   const rels = findRelations(tokens);
   if (rels.length === 0) {
     if (hasRelationInEnv(tokens)) {
@@ -3935,6 +4097,9 @@ function createContext(decls, layout = "denominator", pinned = {}) {
     dimVars,
     freshCount: 0,
     bound: /* @__PURE__ */ new Set(),
+    indices: /* @__PURE__ */ new Set(),
+    whole: /* @__PURE__ */ new Set(),
+    ranges: /* @__PURE__ */ new Map(),
     layout,
     pinned,
     fixed: /* @__PURE__ */ new Set()
@@ -4013,6 +4178,7 @@ function inferType(ctx, node) {
     case "bigop": {
       const saved = new Set(ctx.bound);
       ctx.bound.add(node.idx);
+      ctx.indices.add(node.idx);
       const t = inferType(ctx, node.body);
       ctx.bound = saved;
       if (node.lo === null && node.hi === null) {
@@ -4027,8 +4193,11 @@ function inferType(ctx, node) {
           });
         }
       }
-      if (node.lo) inferType(ctx, node.lo);
-      if (node.hi) inferType(ctx, node.hi);
+      for (const end of [node.lo, node.hi]) {
+        if (!end) continue;
+        inferType(ctx, end);
+        markWhole(ctx, end, true);
+      }
       return t;
     }
     case "block": {
@@ -4083,6 +4252,23 @@ function inferType(ctx, node) {
       return { t: "poly" };
   }
 }
+function isWhole(ctx, name) {
+  return ctx.whole.has(name) || ctx.dimVars.includes(name);
+}
+function isWholeNode(ctx, node) {
+  if (node.k === "num") return node.value.d === 1;
+  if (node.k === "sym") return isWhole(ctx, node.name) || ctx.indices.has(node.name);
+  if (node.k !== "op" || !["add", "sub", "neg", "mul", "dot", "div"].includes(node.op)) return false;
+  return node.args.every((arg) => isWholeNode(ctx, arg));
+}
+function markWhole(ctx, node, declared) {
+  if (node.k === "sym") {
+    const info = ctx.symbols.get(node.name);
+    const size = info?.ty.t === "scalar" && (declared || info.props.some((p) => p === "size"));
+    if (size && !ctx.bound.has(node.name) && !ctx.defs.has(node.name)) ctx.whole.add(node.name);
+  }
+  if (node.k === "op") for (const arg of node.args) markWhole(ctx, arg, declared);
+}
 function isZeroCell(cell) {
   return cell.k === "num" && cell.value.n === 0;
 }
@@ -4120,8 +4306,7 @@ function symbolType(ctx, name, span) {
   }
   const component = componentOf(ctx, name);
   if (component) {
-    const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(name);
-    if (m) symbolType(ctx, m[1], span);
+    symbolType(ctx, indexedName(name).base, span);
     ctx.symbols.set(name, {
       name,
       display: toDisplay(name),
@@ -4132,6 +4317,14 @@ function symbolType(ctx, name, span) {
       assumption: component.assumption
     });
     return component.ty;
+  }
+  const family = familyDecl(ctx, name);
+  if (family) {
+    const ty = declType(family, ctx.decls);
+    const assumption = `${toDisplay(name)} has the shape declared for ${toDisplay(family.name)}`;
+    ctx.symbols.set(name, { name, display: toDisplay(name), ty, props: family.props, source: "inferred", guessed: false, assumption });
+    addNote(ctx, assumption, span);
+    return ty;
   }
   const base2 = baseLetter(name);
   const guess = guessType(ctx, name, base2);
@@ -4192,11 +4385,10 @@ function inferIndexBound(ctx, body, idx, span) {
   const visit = (node) => {
     if (!node || answer) return;
     if (node.k === "sym") {
-      const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(node.name);
-      if (!m) return;
-      const [, base2, subText] = m;
-      const letters = subText.split("");
-      const pos = letters.indexOf(idx);
+      const parts = indexedName(node.name);
+      if (!parts) return;
+      const { base: base2 } = parts;
+      const pos = parts.indices.indexOf(idx);
       if (pos < 0) return;
       const decl = ctx.decls.get(base2);
       const info = ctx.symbols.get(base2);
@@ -4241,19 +4433,25 @@ function dimNode(d, span) {
   return { k: "sym", name: d.v, display: toDisplay(d.v), span };
 }
 function componentOf(ctx, name) {
-  const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(name);
-  if (!m) return null;
-  const [, base2, subText] = m;
+  const parts = indexedName(name);
+  if (!parts) return null;
+  const { base: base2, indices } = parts;
   const decl = ctx.decls.get(base2);
-  const info = ctx.symbols.get(base2);
-  const ty = info?.ty ?? (decl ? declType(decl, ctx.decls) : void 0);
+  const def = ctx.defs.get(base2);
+  const ty = ctx.symbols.get(base2)?.ty ?? (decl ? declType(decl, ctx.decls) : def ? symbolType(ctx, base2, def.span) : void 0);
   if (!ty || ty.t !== "mat") return null;
-  const letters = subText.split("");
-  if (letters.length === 1 && ty.c === 1) {
-    return { ty: { t: "scalar" }, assumption: `${toDisplay(name)} is a component of ${toDisplay(base2)}` };
-  }
-  if (letters.length === 2 && ty.c !== 1) {
-    return { ty: { t: "scalar" }, assumption: `${toDisplay(name)} is a component of ${toDisplay(base2)}` };
+  const count = ty.c !== 1 && indices.length === 1 && /^\d\d$/.test(indices[0]) ? 2 : indices.length;
+  if (count !== (ty.c === 1 ? 1 : 2)) return null;
+  return { ty: { t: "scalar" }, assumption: `${toDisplay(name)} is a component of ${toDisplay(base2)}` };
+}
+function familyDecl(ctx, name) {
+  const parts = indexedName(name);
+  if (!parts) return null;
+  for (const [declared, decl] of ctx.decls) {
+    const pattern = indexedName(declared);
+    if (!pattern || decl.kind === "random" || decl.kind === "function") continue;
+    if (pattern.base !== parts.base || pattern.indices.length !== parts.indices.length) continue;
+    if (pattern.indices.every((expr) => /^[A-Za-z]$/.test(expr))) return decl;
   }
   return null;
 }
@@ -4265,6 +4463,12 @@ function guessType(ctx, name, base2) {
       props: ["ident"],
       assumption: "I is the identity matrix"
     };
+  }
+  const sized = /^I_([a-zA-Z]|\d+)$/.exec(name);
+  if (sized && !ctx.bound.has(sized[1])) {
+    const d = /^\d/.test(sized[1]) ? Number(sized[1]) : { v: sized[1] };
+    if (typeof d !== "number") ctx.whole.add(d.v);
+    return { ty: { t: "mat", r: d, c: d }, props: ["ident"], assumption: `${toDisplay(name)} is the identity matrix of size ${sized[1]}` };
   }
   if (base2 === "0" && !name.includes("_")) {
     return {
@@ -4285,10 +4489,11 @@ function guessType(ctx, name, base2) {
       return { ty: { t: "scalar" }, props: [], assumption: `${name} is a constant` };
     }
   }
+  if (isWhole(ctx, name)) return { ty: { t: "scalar" }, props: ["size"], assumption: `${name} is a size` };
   if (/^[nmdkNTTP]$/.test(base2) && !name.includes("_")) {
     return { ty: { t: "scalar" }, props: ["size"], assumption: `${name} is a size` };
   }
-  if (/^[ijk]$/.test(base2) && ctx.bound.has(base2)) {
+  if (ctx.bound.has(name)) {
     return { ty: { t: "scalar" }, props: [], assumption: `${name} is an index` };
   }
   const isGreek = GREEK.has(base2) || /\\[a-zA-Z]+$/.test(name);
@@ -4388,6 +4593,10 @@ function opType(ctx, node) {
     }
     case "pow": {
       const a = args[0];
+      if (node.args[1]) markWhole(ctx, node.args[1], false);
+      if (isMatrix(a) && !isWideMatrix(a) && a.r !== a.c) {
+        ctx.errors.push({ message: "a power of a vector is not read", span: node.span, kind: "unknown-function" });
+      }
       return a;
     }
     case "inv": {
@@ -4532,6 +4741,10 @@ function callType(ctx, fn, args, span) {
     case "norm1":
     case "normInf":
       return { t: "scalar" };
+    case "factorial":
+    case "binom":
+      for (const arg of args) markWhole(ctx, arg, true);
+      return { t: "scalar" };
     case "var": {
       const a = types[0];
       if (a && isMatrix(a) && !(a.c === 1 && a.r === 1)) return { t: "mat", r: a.r, c: a.r };
@@ -4630,6 +4843,7 @@ function degreeOf(ctx, node, sizes, defs) {
     case "sym": {
       const def = defs?.get(node.name);
       if (def) return degreeOf(ctx, def, sizes, defs);
+      if (isWhole(ctx, node.name) || ctx.ranges.has(node.name)) return ZERO_DEG;
       const info = ctx.symbols.get(node.name);
       if (info && info.source !== "inferred") {
         const deg = recipeDegree(ctx, node.name, info.props, sizes);
@@ -4661,8 +4875,13 @@ function degreeOf(ctx, node, sizes, defs) {
         case "div":
           return { n: args[0].n + args[1].d, d: args[0].d + args[1].n };
         case "pow": {
-          const k = node.args[1]?.k === "num" ? node.args[1].value.n : 2;
-          return { n: args[0].n * k, d: args[0].d * k };
+          const [lo, hi] = wholeRange(ctx, node.args[1], sizes);
+          const up = Math.max(hi, 0);
+          const down = Math.max(-lo, 0);
+          return {
+            n: Math.max(args[0].n * up, args[0].d * down),
+            d: Math.max(args[0].d * up, args[0].n * down)
+          };
         }
         case "inv": {
           const size = matrixSize(ctx, node.args[0], sizes);
@@ -4722,9 +4941,16 @@ function degreeOf(ctx, node, sizes, defs) {
       return { n: 2 * body.n, d: 2 * body.d };
     }
     case "bigop": {
-      const body = degreeOf(ctx, node.body, sizes, defs);
-      if (node.kind === "sum") return body;
       const m = bigopTerms(ctx, node, sizes);
+      const before = ctx.ranges.get(node.idx);
+      const first = node.lo ? wholeRange(ctx, node.lo, sizes)[0] : 1;
+      ctx.ranges.set(node.idx, [first, node.hi ? wholeRange(ctx, node.hi, sizes)[1] : first]);
+      const body = degreeOf(ctx, node.body, sizes, defs);
+      if (before) ctx.ranges.set(node.idx, before);
+      else ctx.ranges.delete(node.idx);
+      if (node.kind === "sum") {
+        return body.d === 0 ? body : { n: body.n + Math.max(0, m - 1) * body.d, d: m * body.d };
+      }
       return { n: m * body.n, d: m * body.d };
     }
     case "block": {
@@ -4765,21 +4991,31 @@ function recipeDegree(ctx, name, props, sizes) {
 }
 var UNROLL_CAP = 1e3;
 function bigopTerms(ctx, node, sizes) {
-  const value = (b, fallback) => {
-    if (b === null) return fallback;
-    if (b.k === "num" && b.value.d === 1) return b.value.n;
-    if (b.k === "sym") {
-      if (sizes.has(b.name)) return sizes.get(b.name);
-      const root = ctx.dims.find(b.name);
-      if (ctx.pinned[root] !== void 0) return ctx.pinned[root];
-      if (sizes.has(root)) return sizes.get(root);
-    }
-    return null;
-  };
-  const lo = value(node.lo, 1);
-  const hi = value(node.hi, Number.NaN);
-  if (lo === null || hi === null || Number.isNaN(hi)) return UNROLL_CAP + 1;
-  return Math.max(0, hi - lo + 1);
+  if (!node.hi) return UNROLL_CAP + 1;
+  const first = node.lo ? wholeRange(ctx, node.lo, sizes)[0] : 1;
+  return Math.max(0, wholeRange(ctx, node.hi, sizes)[1] - first + 1);
+}
+function wholeRange(ctx, node, sizes) {
+  const unknown = [-UNROLL_CAP, UNROLL_CAP];
+  if (!node) return unknown;
+  if (node.k === "num") return [node.value.n / node.value.d, node.value.n / node.value.d];
+  if (node.k === "sym") {
+    const range = ctx.ranges.get(node.name);
+    if (range) return range;
+    if (!isWhole(ctx, node.name) && !sizes.has(node.name)) return unknown;
+    const size = dimSize(ctx, { v: node.name }, sizes);
+    return [size, size];
+  }
+  if (node.k !== "op") return unknown;
+  const [a, b] = node.args.map((arg) => wholeRange(ctx, arg, sizes));
+  if (node.op === "neg") return [-a[1], -a[0]];
+  if (node.op === "add") return [a[0] + b[0], a[1] + b[1]];
+  if (node.op === "sub") return [a[0] - b[1], a[1] - b[0]];
+  if (node.op === "mul" || node.op === "dot") {
+    const products = a.flatMap((x2) => b.map((y) => x2 * y));
+    return [Math.min(...products), Math.max(...products)];
+  }
+  return unknown;
 }
 function dimSize(ctx, d, sizes) {
   if (typeof d === "number") return d;
@@ -5151,33 +5387,8 @@ function collectDimVarsFor(ctx, lhs, rhs, defs) {
   const names = /* @__PURE__ */ new Set();
   const collect = (node) => {
     if (!node) return;
-    switch (node.k) {
-      case "sym":
-        names.add(node.name);
-        return;
-      case "op":
-      case "call":
-        node.args.forEach(collect);
-        return;
-      case "deriv":
-        collect(node.f);
-        node.wrt.forEach(collect);
-        return;
-      case "expect":
-        node.args.forEach(collect);
-        return;
-      case "bigop":
-        collect(node.lo ?? void 0);
-        collect(node.hi ?? void 0);
-        collect(node.body);
-        return;
-      case "block":
-        node.rows.flat().forEach(collect);
-        return;
-      case "raw":
-      case "num":
-        return;
-    }
+    if (node.k === "sym") names.add(node.name);
+    for (const child of childrenOf(node)) collect(child);
   };
   collect(lhs);
   collect(rhs);
@@ -5201,7 +5412,7 @@ function collectDimVarsFor(ctx, lhs, rhs, defs) {
       }
       continue;
     }
-    if (info.ty.t === "scalar" && info.props.some((p) => p === "size")) {
+    if (info.ty.t === "scalar" && (isWhole(ctx, name) || info.props.some((p) => p === "size"))) {
       const root = ctx.dims.find(name);
       if (ctx.pinned[root] === void 0 && fixedSize(ctx, root) === void 0) roots.add(root);
     }
@@ -5221,6 +5432,20 @@ function collectDimVarsFor(ctx, lhs, rhs, defs) {
     if (!out.includes(name) && !name.startsWith("#")) out.push(name);
   }
   return out;
+}
+function countsWithSize(ctx, nodes, defs) {
+  const seen = /* @__PURE__ */ new Set();
+  const visit = (node) => {
+    if (node.k === "sym") {
+      if (isWhole(ctx, node.name)) return true;
+      const def = defs.get(node.name);
+      if (!def || seen.has(node.name)) return false;
+      seen.add(node.name);
+      return visit(def);
+    }
+    return node.k === "bigop" ? visit(node.body) : childrenOf(node).some(visit);
+  };
+  return nodes.some(visit);
 }
 
 // src/core/value.ts
@@ -5293,7 +5518,8 @@ function degreeInVar(node, name) {
         case "div":
           return Infinity;
         case "pow": {
-          const k = node.args[1]?.k === "num" ? node.args[1].value.n : 2;
+          const k = node.args[1]?.k === "num" ? node.args[1].value.n : Infinity;
+          if (degreeInVar(node.args[0], name) === 0 && degreeInVar(node.args[1], name) === 0) return 0;
           return degreeInVar(node.args[0], name) * k;
         }
         case "T":
@@ -5503,463 +5729,6 @@ function isGFpField(f) {
   return typeof f?.isGFp === "boolean" && f.isGFp === true;
 }
 
-// src/core/verdict/shared.ts
-function collectSymbols(node, into) {
-  if (!node) return;
-  switch (node.k) {
-    case "sym":
-      into.add(node.name);
-      return;
-    case "num":
-      return;
-    case "op":
-    case "call":
-      for (const a of node.args) collectSymbols(a, into);
-      return;
-    case "deriv":
-      collectSymbols(node.f, into);
-      for (const w of node.wrt) collectSymbols(w, into);
-      return;
-    case "expect":
-      for (const a of node.args) collectSymbols(a, into);
-      return;
-    case "bigop":
-      collectSymbols(node.lo ?? void 0, into);
-      collectSymbols(node.hi ?? void 0, into);
-      collectSymbols(node.body, into);
-      return;
-    case "block":
-      for (const row of node.rows) for (const cell of row) collectSymbols(cell, into);
-      return;
-    case "raw":
-      return;
-  }
-}
-function rawReason(node) {
-  if (!node) return void 0;
-  if (node.k === "raw") return node.text;
-  switch (node.k) {
-    case "op":
-    case "call":
-      for (const a of node.args) {
-        const r = rawReason(a);
-        if (r) return r;
-      }
-      return void 0;
-    case "deriv":
-      return rawReason(node.f);
-    case "expect":
-      for (const a of node.args) {
-        const r = rawReason(a);
-        if (r) return r;
-      }
-      return void 0;
-    case "bigop":
-      return rawReason(node.lo ?? void 0) ?? rawReason(node.hi ?? void 0) ?? rawReason(node.body);
-    case "block":
-      for (const row of node.rows) {
-        for (const cell of row) {
-          const r = rawReason(cell);
-          if (r) return r;
-        }
-      }
-      return void 0;
-    default:
-      return void 0;
-  }
-}
-function freeVariables(step) {
-  const out = /* @__PURE__ */ new Set();
-  const add2 = (node) => {
-    if (node && node.k === "deriv") {
-      for (const w of node.wrt) if (w.k === "sym") out.add(w.name);
-    }
-  };
-  add2(step.lhs);
-  add2(step.rhs);
-  if (step.premise) {
-    add2(step.premise.lhs);
-    add2(step.premise.rhs);
-  }
-  if (step.conclusion) {
-    add2(step.conclusion.lhs);
-    add2(step.conclusion.rhs);
-  }
-  return out;
-}
-function stepNodes(step) {
-  const out = [];
-  if (step.lhs) out.push(step.lhs);
-  if (step.rhs) out.push(step.rhs);
-  if (step.premise?.lhs) out.push(step.premise.lhs);
-  if (step.premise?.rhs) out.push(step.premise.rhs);
-  if (step.conclusion?.lhs) out.push(step.conclusion.lhs);
-  if (step.conclusion?.rhs) out.push(step.conclusion.rhs);
-  return out;
-}
-function defNameOf(lhs, ctx) {
-  if (!lhs) return void 0;
-  if (lhs.k === "sym") {
-    const caret = lhs.name.lastIndexOf("^");
-    if (caret >= 0 && /^[+-]?[\d.]/.test(lhs.name.slice(caret + 1))) return void 0;
-    return lhs.name;
-  }
-  if (lhs.k === "call") {
-    const decl = ctx.decls.get(lhs.fn);
-    if (decl && decl.kind === "function") return lhs.fn;
-    if (DEFAULT_FUNCTIONS.has(lhs.fn) || /^(normal|uniform)Density$|^norm(1|Inf)$/.test(lhs.fn)) return void 0;
-    return lhs.fn;
-  }
-  return void 0;
-}
-function isFunctionName(ctx, name) {
-  const decl = ctx.decls.get(name);
-  return decl?.kind === "function";
-}
-function hasExpectation(step) {
-  const check2 = (node) => {
-    if (!node) return false;
-    if (node.k === "expect") return true;
-    if (node.k === "op" || node.k === "call") return node.args.some(check2);
-    if (node.k === "deriv") return check2(node.f);
-    if (node.k === "bigop") return check2(node.body);
-    if (node.k === "block") return node.rows.flat().some(check2);
-    return false;
-  };
-  return stepNodes(step).some(check2);
-}
-function fieldClose(field, a, b) {
-  if (isGFpField(field)) return field.eq(a, b);
-  const x2 = field.toNumber(a);
-  const y = field.toNumber(b);
-  const scale = Math.max(1, Math.abs(x2), Math.abs(y));
-  return Math.abs(x2 - y) <= 1e-12 * scale;
-}
-function settingKey(setting) {
-  return [...setting.entries()].map(([k, v]) => `${k}=${v}`).join(",");
-}
-function isSingular(field, m) {
-  if (m.r !== m.c) return false;
-  try {
-    matInv(field, m);
-    return false;
-  } catch {
-    return true;
-  }
-}
-function singularByDesign(props, r, c, corner) {
-  const has = (target) => props.some((x2) => typeof x2 === "string" && x2 === target);
-  if (has("zero")) return true;
-  if (has("idem") || has("proj")) {
-    const rank = corner === 0 ? Math.min(r, c) : Math.max(1, Math.min(r, c) - 1);
-    return rank < Math.min(r, c);
-  }
-  if (has("skew")) return r === c && r % 2 === 1;
-  return false;
-}
-function valuesEqual(field, a, b) {
-  if (a.k === "s" && b.k === "s") return field.eq(a.v, b.v);
-  if (a.k === "m" && b.k === "s" && a.m.r === 1 && a.m.c === 1) return field.eq(a.m.d[0], b.v);
-  if (a.k === "s" && b.k === "m" && b.m.r === 1 && b.m.c === 1) return field.eq(a.v, b.m.d[0]);
-  if (a.k === "m" && b.k === "m") {
-    if (a.m.r !== b.m.r || a.m.c !== b.m.c) return false;
-    for (let i2 = 0; i2 < a.m.d.length; i2++) if (!field.eq(a.m.d[i2], b.m.d[i2])) return false;
-    return true;
-  }
-  return false;
-}
-function sampledNames(step, defs, free = /* @__PURE__ */ new Set()) {
-  const names = /* @__PURE__ */ new Set();
-  for (const node of stepNodes(step)) collectSymbols(node, names);
-  for (const name of [...names]) {
-    const def = defs.get(name);
-    if (def) collectSymbols(def, names);
-  }
-  for (const name of [...names]) {
-    const cut = name.indexOf("_");
-    if (cut > 0) names.add(name.slice(0, cut));
-  }
-  return [...names].filter((name) => !(defs.has(name) && !free.has(name)));
-}
-function sampleFor(ctx, step, defs, setting, sampler, free = /* @__PURE__ */ new Set(), variety = 0) {
-  const values = /* @__PURE__ */ new Map();
-  const quad = /* @__PURE__ */ new Map();
-  const names = sampledNames(step, defs, free);
-  const pegs = new Map(names.map((n, i2) => [n, i2]));
-  for (const name of names) {
-    if (values.has(name)) continue;
-    const info = ctx.symbols.get(name);
-    if (!info) continue;
-    if (info.props.some((p) => p === "component")) continue;
-    const peg = pegs.get(name) ?? 0;
-    if (info.ty.t === "rv") {
-      const dist = info.ty.dist;
-      const f = sampler.field;
-      const literalNumber = (text) => {
-        const match = text.trim().match(/^(-?\d+)(?:\/(\d+))?$/);
-        if (!match) return null;
-        const denominator = match[2] ? Number(match[2]) : 1;
-        if (!denominator) return null;
-        return [Number(match[1]), denominator];
-      };
-      const sigma = dist.kind === "normal" ? dist.sigma : "";
-      const identityLiteral = sigma === "I" || sigma === "1";
-      const muLiteral = dist.kind === "normal" && dist.mu.trim() !== "0" ? literalNumber(dist.mu) : null;
-      const sigmaLiteral = dist.kind === "normal" && !identityLiteral ? literalNumber(sigma) : null;
-      const size = info.ty.of.t === "mat" ? dimSizeOf(ctx, info.ty.of.r, setting) : 1;
-      if (muLiteral !== null && size !== 1) return "unknown";
-      if (sigmaLiteral !== null) return "unknown";
-      let mean;
-      if (dist.kind === "normal" && dist.mu !== "0") {
-        if (muLiteral !== null) {
-          mean = { k: "m", m: { r: 1, c: 1, d: [f.fromRational(muLiteral[0], muLiteral[1])] } };
-        } else {
-          const existing = values.get(dist.mu);
-          if (existing) {
-            mean = existing;
-          } else {
-            mean = { k: "m", m: sampler.sampleGeneral(size, 1) };
-            values.set(dist.mu, mean);
-          }
-        }
-      } else if (dist.kind === "normal") {
-        const f02 = sampler.field;
-        mean = { k: "m", m: { r: size, c: 1, d: new Array(size).fill(f02.zero) } };
-      } else {
-        mean = { k: "m", m: sampler.sampleGeneral(size, 1) };
-      }
-      const root = dist.kind === "normal" && identityLiteral ? { r: size, c: size, d: Array.from({ length: size * size }, (_, i2) => Math.floor(i2 / size) === i2 % size ? f.one : f.zero) } : sampler.sampleGeneral(size, size);
-      const f0 = sampler.field;
-      if (dist.kind === "normal" && !identityLiteral) {
-        values.set(dist.sigma, { k: "m", m: matMul(f0, root, transpose(root)) });
-      }
-      const z2 = sampler.sampleGeneral(size, 1);
-      const meanMat = isMatrixVal(mean) ? mean.m : { r: size, c: 1, d: new Array(size).fill(f.zero) };
-      values.set(name, { k: "m", m: matAdd(f, meanMat, matMul(f, root, z2)) });
-      values.set(`__mean_${name}`, mean);
-      quad.set(name, { name, mean, root, dim: size, rule: GAUSS7 });
-      continue;
-    }
-    if (info.ty.t === "scalar") {
-      const value = info.props.some((p) => p === "pos") ? sampler.samplePositiveScalar() : sampler.sampleScalar(variety, peg);
-      values.set(name, scalar(value));
-      continue;
-    }
-    if (info.ty.t !== "mat") continue;
-    const r = dimSizeOf(ctx, info.ty.r, setting);
-    const c = dimSizeOf(ctx, info.ty.c, setting);
-    const forced = singularByDesign(info.props, r, c, variety >> peg & 1);
-    let placed = false;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const val = sampler.sample({ name, r, c, props: info.props, variety: variety >> peg & 1 });
-      if (!val) continue;
-      if (val.k === "m" && !forced && isSingular(sampler.field, val.m)) continue;
-      values.set(name, val);
-      placed = true;
-      break;
-    }
-    if (!placed) return "unknown";
-  }
-  return { values, quad };
-}
-function collectAssumptions(ctx, step) {
-  const out = /* @__PURE__ */ new Set();
-  for (const name of step.symbols) {
-    const info = ctx.symbols.get(name);
-    if (!info) continue;
-    if (info.assumption) out.add(info.assumption);
-    const props = info.props.map((p) => typeof p === "string" ? PROP_WORDS2[p] : p && "rank" in p ? `of rank ${p.rank}` : null).filter((p) => Boolean(p));
-    const alreadySaid = info.props.every(
-      (p) => typeof p === "string" && (p === "ident" || p === "zero" || p === "ones")
-    );
-    if (props.length && !(info.assumption && alreadySaid)) {
-      out.add(`${info.display || name} is ${props.join(" and ")}`);
-    }
-  }
-  if (!out.size) out.add("every symbol was declared");
-  return [...out];
-}
-function collectDimVars(ctx, step, defs) {
-  const lhs = step.lhs;
-  const rhs = step.rhs;
-  if (step.premise?.lhs || step.conclusion?.lhs) {
-    return collectDimVarsFor(ctx, step.conclusion?.lhs ?? lhs, step.conclusion?.rhs ?? rhs, defs);
-  }
-  return collectDimVarsFor(ctx, lhs, rhs, defs);
-}
-function buildCounterexample(_ctx, _step, setting, sampled, lhs, rhs, field) {
-  const dims = {};
-  for (const [k, v] of setting) dims[k] = v;
-  const residues = {};
-  for (const [name, val] of sampled) {
-    residues[name] = val.k === "s" ? val.v : val.m.d;
-  }
-  const lhsVal = lhs.k === "s" ? lhs.v : lhs.m.d;
-  const rhsVal = rhs.k === "s" ? rhs.v : rhs.m.d;
-  const diff = lhs.k === "s" && rhs.k === "s" ? field.sub(lhs.v, rhs.v) : lhs.k === "m" && rhs.k === "m" ? lhs.m.d.map((x2, i2) => field.sub(x2, rhs.m.d[i2])) : null;
-  return {
-    dims,
-    values: {},
-    lhs: null,
-    rhs: null,
-    diff: null,
-    numpy: "",
-    julia: "",
-    matlab: "",
-    debug: { residues, lhs: lhsVal, rhs: rhsVal, diff }
-  };
-}
-function asScalar(_field, val) {
-  if (isScalarVal(val)) return val.v;
-  if (val.m.r === 1 && val.m.c === 1) return val.m.d[0];
-  return null;
-}
-var PROP_WORDS2 = {
-  sym: "symmetric",
-  spd: "symmetric positive definite",
-  psd: "symmetric positive semi definite",
-  orth: "orthogonal",
-  rot: "a rotation",
-  diag: "diagonal",
-  triu: "upper triangular",
-  tril: "lower triangular",
-  skew: "skew symmetric",
-  idem: "idempotent",
-  proj: "a projector",
-  unit: "unit length",
-  unitary: "unitary",
-  complex: "complex",
-  hermitian: "Hermitian",
-  stoch: "stochastic",
-  pos: "positive",
-  int: "an integer",
-  ident: "the identity",
-  zero: "zero",
-  ones: "ones"
-};
-
-// src/core/verdict/plan.ts
-function planMode(step, ctx, defs) {
-  const nodes = [];
-  if (step.lhs) nodes.push(step.lhs);
-  if (step.rhs) nodes.push(step.rhs);
-  for (const node of nodes) {
-    if (!isRational(node, ctx, defs, /* @__PURE__ */ new Set())) return "numeric";
-  }
-  return "exact";
-}
-function isRational(node, ctx, defs, seen) {
-  switch (node.k) {
-    case "num":
-      return true;
-    case "sym": {
-      const def = defs.get(node.name);
-      if (def) {
-        if (seen.has(node.name)) return true;
-        seen.add(node.name);
-        return isRational(def, ctx, defs, seen);
-      }
-      const info = ctx.symbols.get(node.name);
-      if (info && info.ty.t === "rv") return false;
-      return true;
-    }
-    case "op": {
-      if (node.op === "abs" || node.op === "sqrtm") return false;
-      if (node.op === "norm" || node.op === "normF") return false;
-      if (node.op === "dagger" || node.op === "conj") return node.args.every((a) => isRational(a, ctx, defs, seen));
-      if (node.op === "pow" && node.args[1]?.k === "num" && node.args[1].value.d !== 1) return false;
-      return node.args.every((a) => isRational(a, ctx, defs, seen));
-    }
-    case "call": {
-      const def = defs.get(node.fn);
-      if (def) return isRational(def, ctx, defs, seen);
-      return node.fn === "det" || node.fn === "tr" || node.fn === "trace" || node.fn === "var" || node.fn === "cov" || node.fn === "conj";
-    }
-    case "deriv":
-      return isRational(node.f, ctx, defs, seen);
-    case "expect":
-      return true;
-    case "bigop":
-      return (!node.lo || isRational(node.lo, ctx, defs, seen)) && (!node.hi || isRational(node.hi, ctx, defs, seen)) && isRational(node.body, ctx, defs, seen);
-    case "block":
-      return node.rows.every((row) => row.every((cell) => isRational(cell, ctx, defs, seen)));
-    case "piecewise":
-      return false;
-    case "cond":
-      return isRational(node.lhs, ctx, defs, seen) && isRational(node.rhs, ctx, defs, seen);
-    case "raw":
-      return false;
-  }
-}
-function cornerCount(step, ctx, defs) {
-  let k = 0;
-  for (const name of sampledNames(step, defs)) {
-    const info = ctx.symbols.get(name);
-    if (!info || info.ty.t !== "mat") continue;
-    const has = (target) => info.props.some((x2) => typeof x2 === "string" && x2 === target);
-    if (has("orth") || has("idem") || has("proj") || has("rot")) k++;
-  }
-  return k;
-}
-function sizeSettings(dimVars) {
-  if (dimVars.length === 0) return [/* @__PURE__ */ new Map()];
-  if (dimVars.length === 1) {
-    return [2, 3, 4].map((n) => /* @__PURE__ */ new Map([[dimVars[0], n]]));
-  }
-  if (dimVars.length === 2) {
-    const [a, b] = dimVars;
-    return [
-      /* @__PURE__ */ new Map([[a, 3], [b, 2]]),
-      /* @__PURE__ */ new Map([[a, 2], [b, 3]]),
-      /* @__PURE__ */ new Map([[a, 4], [b, 3]])
-    ];
-  }
-  const cycle = [2, 3, 4, 5];
-  const out = [];
-  for (let shift = 0; shift < 3; shift++) {
-    const m = /* @__PURE__ */ new Map();
-    dimVars.forEach((v, i2) => m.set(v, cycle[(i2 + shift) % cycle.length]));
-    out.push(m);
-  }
-  return out;
-}
-function rowUsesComplexNumbers(ctx, step) {
-  const walkAll = (node) => {
-    const out = [];
-    const stack = [node];
-    while (stack.length) {
-      const n = stack.pop();
-      out.push(n);
-      if ("args" in n && Array.isArray(n.args)) {
-        for (const arg of n.args) stack.push(arg);
-      }
-      if (n.k === "bigop") {
-        stack.push(n.body);
-        if (n.lo) stack.push(n.lo);
-        if (n.hi) stack.push(n.hi);
-      }
-      if (n.k === "deriv") {
-        stack.push(n.f);
-        for (const w of n.wrt) stack.push(w);
-      }
-      if (n.k === "block") for (const row of n.rows) for (const cell of row) stack.push(cell);
-      if (n.k === "expect") for (const arg of n.args) stack.push(arg);
-    }
-    return out;
-  };
-  for (const node of [step.lhs, step.rhs]) {
-    if (!node) continue;
-    for (const n of walkAll(node)) {
-      if (n.k === "op" && (n.op === "dagger" || n.op === "conj")) return true;
-      if (n.k === "call" && n.fn === "conj") return true;
-    }
-  }
-  for (const [, info] of ctx.symbols) {
-    if (info.props.some((p) => p === "unitary" || p === "complex")) return true;
-  }
-  return false;
-}
-
 // src/core/fields/gfp2.ts
 var GFp2Field = class {
   name = "GF(p^2)";
@@ -6079,6 +5848,494 @@ var P1_2 = 2147483647;
 var P2_2 = 2147483587;
 function isGFp2Field(f) {
   return typeof f?.isGFp2 === "boolean" && f.isGFp2 === true;
+}
+
+// src/core/verdict/shared.ts
+function collectSymbols(node, into) {
+  if (!node) return;
+  if (node.k === "sym") into.add(node.name);
+  for (const child of childrenOf(node)) collectSymbols(child, into);
+}
+function rawReason(node) {
+  if (!node) return void 0;
+  if (node.k === "raw") return node.text;
+  switch (node.k) {
+    case "op":
+    case "call":
+      for (const a of node.args) {
+        const r = rawReason(a);
+        if (r) return r;
+      }
+      return void 0;
+    case "deriv":
+      return rawReason(node.f);
+    case "expect":
+      for (const a of node.args) {
+        const r = rawReason(a);
+        if (r) return r;
+      }
+      return void 0;
+    case "bigop":
+      return rawReason(node.lo ?? void 0) ?? rawReason(node.hi ?? void 0) ?? rawReason(node.body);
+    case "block":
+      for (const row of node.rows) {
+        for (const cell of row) {
+          const r = rawReason(cell);
+          if (r) return r;
+        }
+      }
+      return void 0;
+    default:
+      return void 0;
+  }
+}
+function freeVariables(step) {
+  const out = /* @__PURE__ */ new Set();
+  const add2 = (node) => {
+    if (node && node.k === "deriv") {
+      for (const w of node.wrt) if (w.k === "sym") out.add(w.name);
+    }
+  };
+  add2(step.lhs);
+  add2(step.rhs);
+  if (step.premise) {
+    add2(step.premise.lhs);
+    add2(step.premise.rhs);
+  }
+  if (step.conclusion) {
+    add2(step.conclusion.lhs);
+    add2(step.conclusion.rhs);
+  }
+  return out;
+}
+function stepNodes(step) {
+  const out = [];
+  if (step.lhs) out.push(step.lhs);
+  if (step.rhs) out.push(step.rhs);
+  if (step.premise?.lhs) out.push(step.premise.lhs);
+  if (step.premise?.rhs) out.push(step.premise.rhs);
+  if (step.conclusion?.lhs) out.push(step.conclusion.lhs);
+  if (step.conclusion?.rhs) out.push(step.conclusion.rhs);
+  return out;
+}
+function defNameOf(lhs, ctx) {
+  if (!lhs) return void 0;
+  if (lhs.k === "sym") {
+    const caret = lhs.name.lastIndexOf("^");
+    if (caret >= 0 && /^[+-]?[\d.]/.test(lhs.name.slice(caret + 1))) return void 0;
+    return lhs.name;
+  }
+  if (lhs.k === "call") {
+    const decl = ctx.decls.get(lhs.fn);
+    if (decl && decl.kind === "function") return lhs.fn;
+    if (DEFAULT_FUNCTIONS.has(lhs.fn) || /^(normal|uniform)Density$|^norm(1|Inf)$|^(factorial|binom)$/.test(lhs.fn)) return void 0;
+    return lhs.fn;
+  }
+  return void 0;
+}
+function isFunctionName(ctx, name) {
+  const decl = ctx.decls.get(name);
+  return decl?.kind === "function";
+}
+function hasExpectation(step) {
+  const check2 = (node) => {
+    if (!node) return false;
+    if (node.k === "expect") return true;
+    if (node.k === "op" || node.k === "call") return node.args.some(check2);
+    if (node.k === "deriv") return check2(node.f);
+    if (node.k === "bigop") return check2(node.body);
+    if (node.k === "block") return node.rows.flat().some(check2);
+    return false;
+  };
+  return stepNodes(step).some(check2);
+}
+function fieldClose(field, a, b) {
+  if (isGFpField(field)) return field.eq(a, b);
+  const x2 = field.toNumber(a);
+  const y = field.toNumber(b);
+  const scale = Math.max(1, Math.abs(x2), Math.abs(y));
+  return Math.abs(x2 - y) <= 1e-12 * scale;
+}
+function settingKey(setting) {
+  return [...setting.entries()].map(([k, v]) => `${k}=${v}`).join(",");
+}
+function isSingular(field, m) {
+  if (m.r !== m.c) return false;
+  try {
+    matInv(field, m);
+    return false;
+  } catch {
+    return true;
+  }
+}
+function singularByDesign(props, r, c, corner) {
+  const has = (target) => props.some((x2) => typeof x2 === "string" && x2 === target);
+  if (has("zero")) return true;
+  if (has("idem") || has("proj")) {
+    const rank = corner === 0 ? Math.min(r, c) : Math.max(1, Math.min(r, c) - 1);
+    return rank < Math.min(r, c);
+  }
+  if (has("skew")) return r === c && r % 2 === 1;
+  return false;
+}
+function valuesEqual(field, a, b) {
+  if (a.k === "s" && b.k === "s") return field.eq(a.v, b.v);
+  if (a.k === "m" && b.k === "s" && a.m.r === 1 && a.m.c === 1) return field.eq(a.m.d[0], b.v);
+  if (a.k === "s" && b.k === "m" && b.m.r === 1 && b.m.c === 1) return field.eq(a.v, b.m.d[0]);
+  if (a.k === "m" && b.k === "m") {
+    if (a.m.r !== b.m.r || a.m.c !== b.m.c) return false;
+    for (let i2 = 0; i2 < a.m.d.length; i2++) if (!field.eq(a.m.d[i2], b.m.d[i2])) return false;
+    return true;
+  }
+  return false;
+}
+function sampledNames(step, defs, free = /* @__PURE__ */ new Set()) {
+  const names = /* @__PURE__ */ new Set();
+  for (const node of stepNodes(step)) collectSymbols(node, names);
+  for (const name of [...names]) {
+    const def = defs.get(name);
+    if (def) collectSymbols(def, names);
+  }
+  for (const name of [...names]) {
+    const parts = indexedName(name);
+    if (parts) names.add(parts.base);
+  }
+  return [...names].filter((name) => !(defs.has(name) && !free.has(name)));
+}
+function sampleFor(ctx, step, defs, setting, sampler, free = /* @__PURE__ */ new Set(), variety = 0) {
+  const values = /* @__PURE__ */ new Map();
+  const quad = /* @__PURE__ */ new Map();
+  const ints = /* @__PURE__ */ new Map();
+  const names = sampledNames(step, defs, free);
+  const pegs = new Map(names.map((n, i2) => [n, i2]));
+  for (const name of names) {
+    if (values.has(name)) continue;
+    const info = ctx.symbols.get(name);
+    if (!info) continue;
+    if (info.props.some((p) => p === "component")) continue;
+    const peg = pegs.get(name) ?? 0;
+    if (info.ty.t === "rv") {
+      const dist = info.ty.dist;
+      const f = sampler.field;
+      const literalNumber = (text) => {
+        const match = text.trim().match(/^(-?\d+)(?:\/(\d+))?$/);
+        if (!match) return null;
+        const denominator = match[2] ? Number(match[2]) : 1;
+        if (!denominator) return null;
+        return [Number(match[1]), denominator];
+      };
+      const sigma = dist.kind === "normal" ? dist.sigma : "";
+      const identityLiteral = sigma === "I" || sigma === "1";
+      const muLiteral = dist.kind === "normal" && dist.mu.trim() !== "0" ? literalNumber(dist.mu) : null;
+      const sigmaLiteral = dist.kind === "normal" && !identityLiteral ? literalNumber(sigma) : null;
+      const size = info.ty.of.t === "mat" ? dimSizeOf(ctx, info.ty.of.r, setting) : 1;
+      if (muLiteral !== null && size !== 1) return "unknown";
+      if (sigmaLiteral !== null) return "unknown";
+      let mean;
+      if (dist.kind === "normal" && dist.mu !== "0") {
+        if (muLiteral !== null) {
+          mean = { k: "m", m: { r: 1, c: 1, d: [f.fromRational(muLiteral[0], muLiteral[1])] } };
+        } else {
+          const existing = values.get(dist.mu);
+          if (existing) {
+            mean = existing;
+          } else {
+            mean = { k: "m", m: sampler.sampleGeneral(size, 1) };
+            values.set(dist.mu, mean);
+          }
+        }
+      } else if (dist.kind === "normal") {
+        const f02 = sampler.field;
+        mean = { k: "m", m: { r: size, c: 1, d: new Array(size).fill(f02.zero) } };
+      } else {
+        mean = { k: "m", m: sampler.sampleGeneral(size, 1) };
+      }
+      const root = dist.kind === "normal" && identityLiteral ? { r: size, c: size, d: Array.from({ length: size * size }, (_, i2) => Math.floor(i2 / size) === i2 % size ? f.one : f.zero) } : sampler.sampleGeneral(size, size);
+      const f0 = sampler.field;
+      if (dist.kind === "normal" && !identityLiteral) {
+        values.set(dist.sigma, { k: "m", m: matMul(f0, root, transpose(root)) });
+      }
+      const z2 = sampler.sampleGeneral(size, 1);
+      const meanMat = isMatrixVal(mean) ? mean.m : { r: size, c: 1, d: new Array(size).fill(f.zero) };
+      values.set(name, { k: "m", m: matAdd(f, meanMat, matMul(f, root, z2)) });
+      values.set(`__mean_${name}`, mean);
+      quad.set(name, { name, mean, root, dim: size, rule: GAUSS7 });
+      continue;
+    }
+    if (info.ty.t === "scalar" && isWhole(ctx, name)) {
+      const size = dimSizeOf(ctx, { v: name }, setting);
+      ints.set(name, size);
+      values.set(name, scalar(sampler.field.fromRational(size, 1)));
+      continue;
+    }
+    const constant = info.ty.t === "scalar" && !ctx.decls.has(name) ? constantValue(sampler.field, name) : null;
+    if (constant) {
+      values.set(name, constant);
+      continue;
+    }
+    const drawn = instance(name, info, variety, peg);
+    if (drawn === "unknown") return "unknown";
+    if (drawn) values.set(name, drawn);
+  }
+  function instance(name, info, corner, peg) {
+    if (info.ty.t === "scalar") {
+      return scalar(
+        info.props.some((p) => p === "pos") ? sampler.samplePositiveScalar() : sampler.sampleScalar(corner, peg)
+      );
+    }
+    if (info.ty.t !== "mat") return null;
+    const r = dimSizeOf(ctx, info.ty.r, setting);
+    const c = dimSizeOf(ctx, info.ty.c, setting);
+    const forced = singularByDesign(info.props, r, c, corner >> peg & 1);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const val = sampler.sample({ name, r, c, props: info.props, variety: corner >> peg & 1 });
+      if (!val) continue;
+      if (val.k === "m" && !forced && isSingular(sampler.field, val.m)) continue;
+      return val;
+    }
+    return "unknown";
+  }
+  const written = new Map(names.map((name) => [memberName(name, () => void 0), name]));
+  for (const name of names) if (!isFreeIn(step, defs, name)) values.delete(name);
+  let members = 0;
+  const draw = (name, key) => {
+    const known = values.get(written.get(key) ?? key);
+    if (known) return known;
+    const info = ctx.symbols.get(name);
+    const parent = ctx.symbols.get(indexedName(name)?.base ?? "");
+    if (!info || parent?.ty.t === "mat" && !ctx.decls.has(name)) return null;
+    const val = instance(name, info, variety, members++ % 3);
+    if (!val || val === "unknown") return null;
+    values.set(key, val);
+    return val;
+  };
+  return { values, quad, ints, draw };
+}
+function bindSample(env, sample) {
+  for (const [name, value] of sample.values) env.values.set(name, value);
+  for (const [name, value] of sample.quad) env.quad.set(name, value);
+  for (const [name, value] of sample.ints) env.ints.set(name, value);
+  env.draw = sample.draw;
+}
+function constantValue(field, name) {
+  if (isGFpField(field) || isGFp2Field(field)) return null;
+  if (name === "e") return scalar(field.exp(field.one));
+  if (name === "\\pi") return scalar(field.pi);
+  return null;
+}
+function isFreeIn(step, defs, name) {
+  if (!indexedName(name)) return true;
+  const visit = (node, bound) => {
+    if (node.k === "sym") return node.name === name && !mentionsIndex(name, (letter) => bound.has(letter));
+    const inner2 = node.k === "bigop" ? /* @__PURE__ */ new Set([...bound, node.idx]) : bound;
+    return childrenOf(node).some((child) => visit(child, inner2));
+  };
+  return [...stepNodes(step), ...defs.values()].some((node) => visit(node, /* @__PURE__ */ new Set()));
+}
+function collectAssumptions(ctx, step) {
+  const out = /* @__PURE__ */ new Set();
+  for (const name of step.symbols) {
+    const info = ctx.symbols.get(name);
+    if (!info) continue;
+    if (isWhole(ctx, name)) {
+      out.add(`${info.display || name} is a whole number, checked at the sizes listed and not for every one`);
+      continue;
+    }
+    if (info.assumption) out.add(info.assumption);
+    const props = info.props.map((p) => typeof p === "string" ? PROP_WORDS2[p] : p && "rank" in p ? `of rank ${p.rank}` : null).filter((p) => Boolean(p));
+    const alreadySaid = info.props.every(
+      (p) => typeof p === "string" && (p === "ident" || p === "zero" || p === "ones")
+    );
+    if (props.length && !(info.assumption && alreadySaid)) {
+      out.add(`${info.display || name} is ${props.join(" and ")}`);
+    }
+  }
+  if (!out.size) out.add("every symbol was declared");
+  return [...out];
+}
+function collectDimVars(ctx, step, defs) {
+  const lhs = step.lhs;
+  const rhs = step.rhs;
+  if (step.premise?.lhs || step.conclusion?.lhs) {
+    return collectDimVarsFor(ctx, step.conclusion?.lhs ?? lhs, step.conclusion?.rhs ?? rhs, defs);
+  }
+  return collectDimVarsFor(ctx, lhs, rhs, defs);
+}
+function buildCounterexample(_ctx, _step, setting, sampled, lhs, rhs, field) {
+  const dims = {};
+  for (const [k, v] of setting) dims[k] = v;
+  const residues = {};
+  for (const [name, val] of sampled) {
+    residues[name] = val.k === "s" ? val.v : val.m.d;
+  }
+  const lhsVal = lhs.k === "s" ? lhs.v : lhs.m.d;
+  const rhsVal = rhs.k === "s" ? rhs.v : rhs.m.d;
+  const diff = lhs.k === "s" && rhs.k === "s" ? field.sub(lhs.v, rhs.v) : lhs.k === "m" && rhs.k === "m" ? lhs.m.d.map((x2, i2) => field.sub(x2, rhs.m.d[i2])) : null;
+  return {
+    dims,
+    values: {},
+    lhs: null,
+    rhs: null,
+    diff: null,
+    numpy: "",
+    julia: "",
+    matlab: "",
+    debug: { residues, lhs: lhsVal, rhs: rhsVal, diff }
+  };
+}
+function asScalar(_field, val) {
+  if (isScalarVal(val)) return val.v;
+  if (val.m.r === 1 && val.m.c === 1) return val.m.d[0];
+  return null;
+}
+var PROP_WORDS2 = {
+  sym: "symmetric",
+  spd: "symmetric positive definite",
+  psd: "symmetric positive semi definite",
+  orth: "orthogonal",
+  rot: "a rotation",
+  diag: "diagonal",
+  triu: "upper triangular",
+  tril: "lower triangular",
+  skew: "skew symmetric",
+  idem: "idempotent",
+  proj: "a projector",
+  unit: "unit length",
+  unitary: "unitary",
+  complex: "complex",
+  hermitian: "Hermitian",
+  stoch: "stochastic",
+  pos: "positive",
+  int: "an integer",
+  ident: "the identity",
+  zero: "zero",
+  ones: "ones"
+};
+
+// src/core/verdict/plan.ts
+function planMode(step, ctx, defs) {
+  const nodes = [];
+  if (step.lhs) nodes.push(step.lhs);
+  if (step.rhs) nodes.push(step.rhs);
+  for (const node of nodes) {
+    if (!isRational(node, ctx, defs, /* @__PURE__ */ new Set())) return "numeric";
+  }
+  return "exact";
+}
+function isRational(node, ctx, defs, seen) {
+  switch (node.k) {
+    case "num":
+      return true;
+    case "sym": {
+      const def = defs.get(node.name);
+      if (def) {
+        if (seen.has(node.name)) return true;
+        seen.add(node.name);
+        return isRational(def, ctx, defs, seen);
+      }
+      const info = ctx.symbols.get(node.name);
+      if (info && info.ty.t === "rv") return false;
+      return true;
+    }
+    case "op": {
+      if (node.op === "abs" || node.op === "sqrtm") return false;
+      if (node.op === "norm" || node.op === "normF") return false;
+      if (node.op === "dagger" || node.op === "conj") return node.args.every((a) => isRational(a, ctx, defs, seen));
+      if (node.op === "pow" && node.args[1] && !isWholeNode(ctx, node.args[1])) return false;
+      return node.args.every((a) => isRational(a, ctx, defs, seen));
+    }
+    case "call": {
+      const def = defs.get(node.fn);
+      if (def) return isRational(def, ctx, defs, seen);
+      return node.fn === "det" || node.fn === "tr" || node.fn === "trace" || node.fn === "var" || node.fn === "cov" || node.fn === "conj" || node.fn === "binom" || node.fn === "factorial";
+    }
+    case "deriv":
+      return isRational(node.f, ctx, defs, seen);
+    case "expect":
+      return true;
+    case "bigop":
+      return (!node.lo || isRational(node.lo, ctx, defs, seen)) && (!node.hi || isRational(node.hi, ctx, defs, seen)) && isRational(node.body, ctx, defs, seen);
+    case "block":
+      return node.rows.every((row) => row.every((cell) => isRational(cell, ctx, defs, seen)));
+    case "piecewise":
+      return false;
+    case "cond":
+      return isRational(node.lhs, ctx, defs, seen) && isRational(node.rhs, ctx, defs, seen);
+    case "raw":
+      return false;
+  }
+}
+function cornerCount(step, ctx, defs) {
+  let k = 0;
+  for (const name of sampledNames(step, defs)) {
+    const info = ctx.symbols.get(name);
+    if (!info || info.ty.t !== "mat") continue;
+    const has = (target) => info.props.some((x2) => typeof x2 === "string" && x2 === target);
+    if (has("orth") || has("idem") || has("proj") || has("rot")) k++;
+  }
+  return k;
+}
+function sizeSettings(dimVars, counted = false) {
+  if (dimVars.length === 0) return [/* @__PURE__ */ new Map()];
+  if (counted) {
+    const steps = [1, 5, 7, 11];
+    return Array.from({ length: 12 }, (_, t) => new Map(dimVars.map((v, i2) => [v, 2 + (t * steps[i2 % 4] + i2) % 12])));
+  }
+  if (dimVars.length === 1) {
+    return [2, 3, 4].map((n) => /* @__PURE__ */ new Map([[dimVars[0], n]]));
+  }
+  if (dimVars.length === 2) {
+    const [a, b] = dimVars;
+    return [
+      /* @__PURE__ */ new Map([[a, 3], [b, 2]]),
+      /* @__PURE__ */ new Map([[a, 2], [b, 3]]),
+      /* @__PURE__ */ new Map([[a, 4], [b, 3]])
+    ];
+  }
+  const cycle = [2, 3, 4, 5];
+  const out = [];
+  for (let shift = 0; shift < 3; shift++) {
+    const m = /* @__PURE__ */ new Map();
+    dimVars.forEach((v, i2) => m.set(v, cycle[(i2 + shift) % cycle.length]));
+    out.push(m);
+  }
+  return out;
+}
+function rowUsesComplexNumbers(ctx, step) {
+  const walkAll = (node) => {
+    const out = [];
+    const stack = [node];
+    while (stack.length) {
+      const n = stack.pop();
+      out.push(n);
+      if ("args" in n && Array.isArray(n.args)) {
+        for (const arg of n.args) stack.push(arg);
+      }
+      if (n.k === "bigop") {
+        stack.push(n.body);
+        if (n.lo) stack.push(n.lo);
+        if (n.hi) stack.push(n.hi);
+      }
+      if (n.k === "deriv") {
+        stack.push(n.f);
+        for (const w of n.wrt) stack.push(w);
+      }
+      if (n.k === "block") for (const row of n.rows) for (const cell of row) stack.push(cell);
+      if (n.k === "expect") for (const arg of n.args) stack.push(arg);
+    }
+    return out;
+  };
+  for (const node of [step.lhs, step.rhs]) {
+    if (!node) continue;
+    for (const n of walkAll(node)) {
+      if (n.k === "op" && (n.op === "dagger" || n.op === "conj")) return true;
+      if (n.k === "call" && n.fn === "conj") return true;
+    }
+  }
+  for (const [, info] of ctx.symbols) {
+    if (info.props.some((p) => p === "unitary" || p === "complex")) return true;
+  }
+  return false;
 }
 
 // src/core/prng.ts
@@ -6384,7 +6641,8 @@ var Sampler = class {
     if (isGFpField(f)) return randField(this.rng, f.p);
     if (f instanceof GFp2Field) return f.random(this.rng);
     const z2 = this.norm();
-    const sign2 = (variety >> index & 1) === 1 ? -1 : 1;
+    const negative = index < 3 ? (variety >> index & 1) === 1 : this.rng() < 0.5;
+    const sign2 = negative ? -1 : 1;
     const cls = (variety + index) % 3;
     const magnitude = cls === 0 ? f.mul(f.abs(z2), f.fromRational(1, 10)) : cls === 1 ? f.abs(z2) : f.mul(f.abs(z2), f.fromRational(5, 1));
     return sign2 < 0 ? f.neg(magnitude) : magnitude;
@@ -6663,7 +6921,7 @@ var EvalError = class extends Error {
   }
 };
 function makeEnv(field, random2) {
-  return { field, values: /* @__PURE__ */ new Map(), defs: /* @__PURE__ */ new Map(), memo: /* @__PURE__ */ new Map(), quad: /* @__PURE__ */ new Map(), sizes: /* @__PURE__ */ new Map(), random: random2 };
+  return { field, values: /* @__PURE__ */ new Map(), defs: /* @__PURE__ */ new Map(), memo: /* @__PURE__ */ new Map(), quad: /* @__PURE__ */ new Map(), sizes: /* @__PURE__ */ new Map(), index: /* @__PURE__ */ new Map(), ints: /* @__PURE__ */ new Map(), random: random2 };
 }
 function evalCondition(f, node, env) {
   if (node.k !== "cond") {
@@ -6692,42 +6950,96 @@ function evalCondition(f, node, env) {
       throw new EvalError("a case condition is = \\le \\ge < or >");
   }
 }
-function componentValue(f, node, env) {
-  if (node.k !== "sym") return null;
-  const m = /^([A-Za-z]+)_([A-Za-z0-9]+)$/.exec(node.name);
-  if (!m) return null;
-  const base2 = m[1];
-  const subText = m[2];
-  const baseVal = env.values.get(base2);
-  if (!baseVal || baseVal.k !== "m") return null;
-  const letters = subText.split("");
-  const indexOf = (letter, upper) => {
-    if (/^[0-9]+$/.test(letter)) {
-      const k2 = parseInt(letter, 10) - 1;
-      return k2 >= 0 && k2 < upper ? k2 : null;
-    }
-    const bound = env.values.get(letter);
-    if (!bound || bound.k !== "s") return null;
-    const k = f.toNumber(bound.v);
-    const idx = Math.round(k);
-    if (!Number.isFinite(k) || Math.abs(k - idx) > 1e-6) return null;
-    const zeroBased = idx - 1;
-    if (zeroBased < 0 || zeroBased >= upper) {
-      throw new EvalError(`the index ${letter} is out of bounds`);
-    }
-    return zeroBased;
-  };
-  const mat2 = baseVal.m;
-  if (mat2.c === 1) {
-    if (letters.length !== 1) return null;
-    const row2 = indexOf(letters[0], mat2.r);
-    return row2 === null ? null : scalar(mat2.d[row2]);
+function letterValue(env, letter) {
+  return env.index.get(letter) ?? env.ints.get(letter) ?? env.sizes.get(letter);
+}
+function wholeValue(node, env) {
+  if (!node) return null;
+  if (node.k === "num") return node.value.d === 1 ? node.value.n : null;
+  if (node.k === "sym") return letterValue(env, node.name) ?? null;
+  if (node.k !== "op") return null;
+  const [a, b] = node.args.map((arg) => wholeValue(arg, env));
+  if (a === null || b === null) return null;
+  switch (node.op) {
+    case "neg":
+      return -a;
+    case "add":
+      return a + b;
+    case "sub":
+      return a - b;
+    case "mul":
+    case "dot":
+      return a * b;
+    case "div":
+      return b !== 0 && a % b === 0 ? a / b : null;
+    default:
+      return null;
   }
-  if (letters.length !== 2) return null;
-  const row = indexOf(letters[0], mat2.r);
-  const col = indexOf(letters[1], mat2.c);
+}
+function withIndex(env, name, value, run) {
+  const { values, index } = env;
+  const before = values.get(name);
+  const indexBefore = index.get(name);
+  values.set(name, scalar(env.field.fromRational(value, 1)));
+  index.set(name, value);
+  try {
+    return run();
+  } finally {
+    if (before) values.set(name, before);
+    else values.delete(name);
+    if (indexBefore === void 0) index.delete(name);
+    else index.set(name, indexBefore);
+  }
+}
+function usesIndex(node, env, seen = /* @__PURE__ */ new Set()) {
+  if (node.k === "sym") {
+    if (env.index.has(node.name) || mentionsIndex(node.name, (letter) => env.index.has(letter))) return true;
+    const def = env.defs.get(node.name);
+    if (!def || seen.has(node.name)) return false;
+    seen.add(node.name);
+    return usesIndex(def, env, seen);
+  }
+  return childrenOf(node).some((child) => usesIndex(child, env, seen));
+}
+function memberValue(f, name, env) {
+  const value = (letter) => letterValue(env, letter);
+  const parts = indexedName(name);
+  for (const [defined, body] of env.defs) {
+    const pattern = indexedName(defined);
+    if (!pattern || pattern.base !== parts.base || pattern.indices.length !== parts.indices.length) continue;
+    if (!pattern.indices.every((letter) => /^[A-Za-z]$/.test(letter))) continue;
+    const at = parts.indices.map((expr) => indexValue(expr, value));
+    if (at.some((v) => v === null)) continue;
+    const run = pattern.indices.reduceRight(
+      (inner2, letter, i2) => () => withIndex(env, letter, at[i2], inner2),
+      () => evalNode(f, body, env)
+    );
+    return run();
+  }
+  const key = memberName(name, value);
+  const member = env.values.get(key) ?? env.draw?.(name, key);
+  if (member) return member;
+  const fixed = mentionsIndex(name, (letter) => env.index.has(letter)) ? void 0 : env.values.get(name);
+  if (fixed) return fixed;
+  if (env.quad.has(name)) throw new EvalError(`a sum over the random variables ${name} is not read`);
+  throw new EvalError(`the family ${name} is not read here; declare ${name}`);
+}
+function componentValue(f, node, env) {
+  const parts = indexedName(node.name);
+  if (!parts) return null;
+  const { base: base2, indices } = parts;
+  const baseVal = env.values.get(base2) ?? (env.defs.has(base2) ? evalNode(f, { ...node, name: base2 }, env) : void 0);
+  if (!baseVal || baseVal.k !== "m") return null;
+  const mat2 = baseVal.m;
+  const list = mat2.c !== 1 && indices.length === 1 && /^\d\d$/.test(indices[0]) ? [...indices[0]] : indices;
+  if (list.length !== (mat2.c === 1 ? 1 : 2)) return null;
+  const at = list.map((expr) => indexValue(expr, (letter) => letterValue(env, letter)));
+  const [row, col = 1] = at;
   if (row === null || col === null) return null;
-  return scalar(mat2.d[row * mat2.c + col]);
+  if (row < 1 || row > mat2.r || col < 1 || col > mat2.c) {
+    throw new DomainError(`${base2} has no entry ${at.join(", ")} at this size`);
+  }
+  return scalar(mat2.d[(row - 1) * mat2.c + col - 1]);
 }
 function requireMatrix(val, what) {
   if (isMatrixVal(val)) return val.m;
@@ -6746,30 +7058,35 @@ function evalNode(f, node, env) {
     case "num":
       return scalar(f.fromRational(node.value.n, node.value.d));
     case "sym": {
-      const direct = env.values.get(node.name);
+      const member = mentionsIndex(node.name, (letter) => env.index.has(letter) || env.ints.has(letter));
+      const direct = member ? void 0 : env.values.get(node.name);
       if (direct) return direct;
       const def = env.defs.get(node.name);
       if (def) {
-        const cached = env.memo.get(node.name);
+        const varies = env.index.size > 0 && usesIndex(def, env);
+        const cached = varies ? void 0 : env.memo.get(node.name);
         if (cached) return cached;
         const value = evalNode(f, def, env);
-        env.memo.set(node.name, value);
+        if (!varies) env.memo.set(node.name, value);
         return value;
       }
       const component = componentValue(f, node, env);
       if (component) return component;
+      if (member) return memberValue(f, node.name, env);
       throw new EvalError(`no value for ${node.name}`);
     }
     case "op":
       if (node.op === "pow" && node.args[1]?.k === "num" && node.args[1].value.d !== 1) {
         return rationalPower(f, evalNode(f, node.args[0], env), node.args[1].value);
       }
+      if (node.op === "pow") return power(f, node, env);
       return evalOp(f, node.op, node.args.map((a) => evalNode(f, a, env)), env);
     case "call": {
       if (node.fn === "var" || node.fn === "cov") {
         const over = node.args[0]?.k === "sym" ? [node.args[0].name] : [];
         return evalExpect(f, { k: "expect", op: node.fn === "var" ? "Var" : "Cov", args: node.args, over, span: node.span }, env);
       }
+      if (node.fn === "factorial" || node.fn === "binom") return counting(f, node, env);
       return evalCall(f, node.fn, node.args.map((a) => evalNode(f, a, env)), env);
     }
     case "deriv":
@@ -6777,31 +7094,26 @@ function evalNode(f, node, env) {
     case "expect":
       return evalExpect(f, node, env);
     case "bigop": {
-      const bound = (node2, what) => {
-        if (node2.k === "sym" && env.sizes.has(node2.name)) return env.sizes.get(node2.name);
-        return Math.round(f.toNumber(requireScalar(evalNode(f, node2, env), what)));
+      const bound = (node2) => {
+        const value = wholeValue(node2, env);
+        if (value === null) throw new EvalError("the range of the sum is not read as whole numbers");
+        return value;
       };
-      const lo = node.lo ? bound(node.lo, "a sum bound") : 1;
       if (node.hi === null) {
         throw new EvalError("the range of the sum is not given");
       }
-      const hi = bound(node.hi, "a sum bound");
+      const lo = node.lo ? bound(node.lo) : 1;
+      const hi = bound(node.hi);
       const UNROLL_CAP2 = 1e3;
       if (hi - lo > UNROLL_CAP2) {
         throw new EvalError(`the sum from ${lo} to ${hi} is too long to unroll`);
       }
-      if (hi < lo) {
+      if (hi < lo - 1) {
         throw new EvalError(`the sum from ${lo} to ${hi} runs backwards`);
       }
       let acc = null;
       for (let i2 = lo; i2 <= hi; i2++) {
-        const saved = env.values.get(node.idx);
-        env.values.set(node.idx, scalar(f.fromRational(i2, 1)));
-        env.memo.delete(node.idx);
-        const term = evalNode(f, node.body, env);
-        env.memo.delete(node.idx);
-        if (saved) env.values.set(node.idx, saved);
-        else env.values.delete(node.idx);
+        const term = withIndex(env, node.idx, i2, () => evalNode(f, node.body, env));
         acc = acc === null ? term : evalOp(f, node.kind === "prod" ? "mul" : "add", [acc, term], env);
       }
       if (!acc) return scalar(node.kind === "prod" ? f.one : f.zero);
@@ -6832,6 +7144,36 @@ function evalNode(f, node, env) {
     case "raw":
       throw new EvalError(`unsupported construct: ${node.text}`);
   }
+}
+var POWER_CAP = 1e3;
+function power(f, node, env) {
+  const base2 = evalNode(f, node.args[0], env);
+  const k = wholeValue(node.args[1], env);
+  if (k !== null) {
+    if (Math.abs(k) > POWER_CAP) throw new EvalError(`the power ${k} is not read, it is too high`);
+    const raised = evalOp(f, "pow", [base2, scalar(f.fromRational(Math.abs(k), 1))], env, Math.abs(k));
+    return k < 0 ? evalOp(f, "inv", [raised], env) : raised;
+  }
+  const x2 = scalarOf(base2);
+  const y = scalarOf(evalNode(f, node.args[1], env));
+  if (x2 === null || y === null) throw new EvalError("a matrix to a power that is not a whole number is not read");
+  if (isGFpField(f) || isGFp2Field(f)) throw new EvalError("a real power is not read over a finite field");
+  if (f.cmp(x2, f.zero) <= 0) throw new DomainError("a real power of a number that is not positive");
+  return scalar(f.exp(f.mul(y, f.log(x2))));
+}
+function counting(f, node, env) {
+  const [n, k] = node.args.map((arg) => wholeValue(arg, env));
+  const what = node.fn === "binom" ? "a binomial coefficient" : "a factorial";
+  if (n === null || k === null) throw new EvalError(`${what} is not read for anything but whole numbers`);
+  if (n < 0 || n > POWER_CAP) throw new DomainError(`${what} of ${n}`);
+  let acc = f.one;
+  if (node.fn === "factorial") {
+    for (let i2 = 2; i2 <= n; i2++) acc = f.mul(acc, f.fromRational(i2, 1));
+    return scalar(acc);
+  }
+  if (k < 0 || k > n) return scalar(f.zero);
+  for (let i2 = 1; i2 <= k; i2++) acc = f.div(f.mul(acc, f.fromRational(n - k + i2, 1)), f.fromRational(i2, 1));
+  return scalar(acc);
 }
 function rationalPower(f, base2, r) {
   const x2 = scalarOf(base2);
@@ -6888,7 +7230,7 @@ function evalExpect(f, node, env) {
   const product = evalOp(f, "mul", [meanFirst, evalOp(f, "T", [meanSecond], env)], env);
   return evalOp(f, "sub", [both, product], env);
 }
-function evalOp(f, op, args, _env) {
+function evalOp(f, op, args, _env, exponent = 2) {
   switch (op) {
     case "add":
     case "sub": {
@@ -6959,7 +7301,7 @@ function evalOp(f, op, args, _env) {
     }
     case "pow": {
       const a = args[0];
-      const k = nodeExponent(f, args[1]);
+      const k = exponent;
       if (isScalarVal(a)) {
         let acc = f.one;
         for (let i2 = 0; i2 < k; i2++) acc = f.mul(acc, a.v);
@@ -7061,14 +7403,6 @@ function evalOp(f, op, args, _env) {
     default:
       throw new EvalError(`unknown operation ${op}`);
   }
-}
-function nodeExponent(field, val) {
-  if (isScalarVal(val)) {
-    const direct = Number(val.v);
-    if (Number.isFinite(direct)) return Math.max(0, Math.round(direct));
-    return Math.max(0, Math.round(field.toNumber(val.v)));
-  }
-  return 2;
 }
 function evalCall(f, fn, args, env) {
   const a0 = args[0];
@@ -7183,13 +7517,20 @@ function toHyperDual(f, m) {
     d: m.d.map((x2) => ({ v: x2, e1: f.zero, e2: f.zero, e12: f.zero }))
   };
 }
+function lifted(env, lift) {
+  return (name, key) => {
+    const val = env.draw?.(name, key);
+    if (!val) return null;
+    return isScalarVal(val) ? scalar(lift(val.v)) : { k: "m", m: { ...val.m, d: val.m.d.map(lift) } };
+  };
+}
 function dualEnv(env, dual) {
   const values = /* @__PURE__ */ new Map();
   for (const [name, val] of env.values) {
     if (isScalarVal(val)) values.set(name, scalar({ v: val.v, t: dual.base.zero }));
     else values.set(name, { k: "m", m: toDual(dual.base, val.m) });
   }
-  return { field: dual, values, defs: env.defs, memo: /* @__PURE__ */ new Map(), quad: /* @__PURE__ */ new Map(), sizes: env.sizes, random: env.random };
+  return { field: dual, values, defs: env.defs, memo: /* @__PURE__ */ new Map(), quad: /* @__PURE__ */ new Map(), sizes: env.sizes, index: new Map(env.index), ints: env.ints, draw: lifted(env, (v) => ({ v, t: dual.base.zero })), random: env.random };
 }
 function hyperEnv(env, hyper) {
   const values = /* @__PURE__ */ new Map();
@@ -7200,7 +7541,7 @@ function hyperEnv(env, hyper) {
       values.set(name, { k: "m", m: toHyperDual(hyper.base, val.m) });
     }
   }
-  return { field: hyper, values, defs: env.defs, memo: /* @__PURE__ */ new Map(), quad: /* @__PURE__ */ new Map(), sizes: env.sizes, random: env.random };
+  return { field: hyper, values, defs: env.defs, memo: /* @__PURE__ */ new Map(), quad: /* @__PURE__ */ new Map(), sizes: env.sizes, index: new Map(env.index), ints: env.ints, draw: lifted(env, (v) => ({ v, e1: hyper.base.zero, e2: hyper.base.zero, e12: hyper.base.zero })), random: env.random };
 }
 function directionalDerivative(base2, fnNode, env, wrtName, baseValue, direction) {
   const dual = new DualField(base2);
@@ -7426,7 +7767,7 @@ function evaluateSides(field, lhsNode, rhsNode, env, sampler) {
 // src/core/verdict/exact.ts
 function checkExact(step, ctx, defs, opts, card) {
   const dimVars = collectDimVars(ctx, step, defs);
-  const settings = sizeSettings(dimVars);
+  const settings = sizeSettings(dimVars, countsWithSize(ctx, stepNodes(step), defs));
   const complex = rowUsesComplexNumbers(ctx, step);
   const primes = complex ? [P1_2, P2_2] : [P1, P2];
   const corners = cornerCount(step, ctx, defs);
@@ -7537,7 +7878,8 @@ function checkExact(step, ctx, defs, opts, card) {
   const stepSymbols = /* @__PURE__ */ new Set();
   collectSymbols(step.lhs, stepSymbols);
   collectSymbols(step.rhs, stepSymbols);
-  if (worstDegree === 0 && stepSymbols.size > 0) {
+  const sampled = [...stepSymbols].some((name) => !isWhole(ctx, name) && !ctx.indices.has(name));
+  if (worstDegree === 0 && sampled) {
     const message = "the degree bound of this step came out as 0 although symbols were sampled, which is an engine gap; SAMOSA claims nothing here";
     return {
       id: step.id,
@@ -7588,8 +7930,7 @@ function runExactTrial(step, ctx, defs, setting, p, rng, trial, makeField) {
   if (sampled === "unknown") {
     return { kind: "unknown", message: "SAMOSA could not sample an instance of these objects" };
   }
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
   const sides = evaluateSides(field, step.lhs, step.rhs, env, sampler);
   if (sides.kind === "unknown") {
     return { kind: "unknown", message: sides.message, domain: sides.domain, shape: sides.shape };
@@ -9937,7 +10278,7 @@ var DecField = class {
 var NUMERIC_TRIALS = 8;
 function checkNumeric(step, ctx, defs, opts, card) {
   const dimVars = collectDimVars(ctx, step, defs);
-  const settings = sizeSettings(dimVars);
+  const settings = sizeSettings(dimVars, countsWithSize(ctx, stepNodes(step), defs));
   const sizes = [];
   const assumptions = collectAssumptions(ctx, step);
   let f64Max = 0;
@@ -10100,8 +10441,7 @@ function numericDelta(ctx, defs, step, setting, rng, trial, field) {
   const free = freeVariables(step);
   const sampled = sampleFor(ctx, step, defs, setting, sampler, free, trial);
   if (sampled === "unknown") return null;
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
   const sides = evaluateSides(field, step.lhs, step.rhs, env, sampler);
   if (sides.kind === "unknown") {
     if (sides.shape) return { delta: Number.NaN, shapeMessage: sides.message };
@@ -10109,8 +10449,54 @@ function numericDelta(ctx, defs, step, setting, rng, trial, field) {
     return "domain";
   }
   if (sides.kind === "equal") return { delta: 0 };
-  const delta = relativeDelta(field, sides.lhs, sides.rhs);
+  let delta = relativeDelta(field, sides.lhs, sides.rhs);
+  if (delta > 1e-40) {
+    const scale = Math.max(...[step.lhs, step.rhs].map((node) => roundingScale(field, node, env)));
+    const plain = Math.max(largest(field, sides.lhs), largest(field, sides.rhs));
+    if (scale > plain) delta = Number.isFinite(delta) ? delta * plain / scale : delta;
+  }
   return Number.isFinite(delta) ? { delta } : "domain";
+}
+function largest(field, val) {
+  const entries = val.k === "s" ? [val.v] : val.m.d;
+  return entries.reduce((acc, x2) => Math.max(acc, Math.abs(field.toNumber(x2))), 0);
+}
+function roundingScale(field, node, env) {
+  try {
+    const own = largest(field, evalNode(field, node, env));
+    if (node.k !== "op" && node.k !== "call") return own;
+    const [a = 0, b = 0] = node.args.map((arg) => roundingScale(field, arg, env));
+    const size = (i2) => largest(field, evalNode(field, node.args[i2], env));
+    const kind = node.k === "op" ? node.op : node.fn;
+    switch (kind) {
+      case "add":
+      case "sub":
+        return Math.max(own, a, b);
+      case "neg":
+      case "T":
+      case "tr":
+        return Math.max(own, a);
+      case "mul":
+      case "dot":
+      case "inner":
+        return Math.max(own, a * b);
+      case "div":
+        return Math.max(own, a / size(1) * Math.max(1, b / size(1)));
+      case "sin":
+      case "cos":
+      case "tan":
+        return Math.max(own, a);
+      case "log":
+      case "ln":
+        return Math.max(own, a / size(0));
+      case "exp":
+        return own * Math.max(1, a);
+      default:
+        return own;
+    }
+  } catch {
+    return 0;
+  }
 }
 function relativeDelta(field, a, b) {
   const flat = (v) => v.k === "s" ? [field.toNumber(v.v)] : v.m.d.map((x2) => field.toNumber(x2));
@@ -10329,8 +10715,7 @@ function checkMonteCarlo(step, ctx, defs, opts, card) {
     env.sizes = new Map(setting);
     const sampled = sampleFor(ctx, step, defs, setting, sampler, freeVariables(step), 0);
     if (sampled === "unknown") return failure("SAMOSA could not sample an instance for the Monte Carlo check");
-    for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-    for (const [name, quad] of sampled.quad.entries()) env.quad.set(name, quad);
+    bindSample(env, sampled);
     const estimates = /* @__PURE__ */ new Map();
     for (const node of expectNodes) {
       const estimate = estimateExpectation(
@@ -10616,8 +11001,7 @@ function runImplicationTrial(step, ctx, defs, setting, p, rng) {
   env.sizes = new Map(setting);
   const sampled = sampleFor(ctx, step, defs, setting, sampler);
   if (sampled === "unknown") return { kind: "unknown", message: "could not sample an instance" };
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
   const conclusionLhs = conclusion.lhs;
   const pivot = conclusionLhs && conclusionLhs.k === "sym" ? conclusionLhs.name : void 0;
   if (!pivot) return { kind: "unknown", message: "the conclusion is not about a single variable" };
@@ -10768,8 +11152,7 @@ function newtonImplication(step, ctx, defs, opts, card, setting, assumptions, si
   env.sizes = new Map(setting);
   const sampled = sampleFor(ctx, step, defs, setting, sampler);
   if (sampled === "unknown") return null;
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
   const conclusion = step.conclusion;
   const pivot = conclusion.lhs && conclusion.lhs.k === "sym" ? conclusion.lhs.name : void 0;
   if (!pivot) return null;
@@ -11605,8 +11988,7 @@ function sampleInstance(ctx, step, defs, setting, sampler, trial) {
   env.sizes = new Map(setting);
   const sampled = sampleFor(ctx, step, defs, setting, sampler, /* @__PURE__ */ new Set(), trial);
   if (sampled === "unknown") return null;
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quad] of sampled.quad.entries()) env.quad.set(name, quad);
+  bindSample(env, sampled);
   return env;
 }
 function asScalar2(v) {
@@ -11836,7 +12218,7 @@ function isAffineIn(lhs, rv, rvTy, ctx, defs) {
     const env = makeEnv(field, rng);
     env.defs = defs;
     env.sizes = new Map(setting);
-    env.quad = sampled.quad;
+    bindSample(env, sampled);
     const draw = () => {
       if (rvTy.t === "mat") {
         const r = rvTy.r ? dimSizeOf(ctx, rvTy.r, setting) : 1;
@@ -12091,7 +12473,7 @@ function checkProportionality(step, ctx, defs, opts, card) {
         annotation: step.annotation
       };
     }
-    for (const [name2, value] of sampled.values.entries()) env.values.set(name2, value);
+    bindSample(env, sampled);
     const name = variable ?? guessProportionalityVariable(step, ctx);
     if (!name) {
       const message = "SAMOSA does not know which variable this proportionality is taken in. Write \\propto_x.";
@@ -12647,6 +13029,8 @@ function renderNode(node) {
 }
 var COMMANDS = /* @__PURE__ */ new Set(["det", "exp", "log", "ln", "sin", "cos", "tan", "tanh", "sinh", "cosh", "min", "max"]);
 function renderCall(fn, args) {
+  if (fn === "binom") return `\\binom{${args[0]}}{${args[1]}}`;
+  if (fn === "factorial") return `\\left(${args[0]}\\right)!`;
   if (fn === "sqrt") return `\\sqrt{${args[0]}}`;
   if (fn === "norm1") return `\\left\\|${args[0]}\\right\\|_1`;
   if (fn === "normInf") return `\\left\\|${args[0]}\\right\\|_{\\infty}`;
@@ -14504,8 +14888,7 @@ function identifyRule(parsed, step, spent) {
               matched = false;
               break;
             }
-            for (const [name, value] of sample.values.entries()) env.values.set(name, value);
-            for (const [name, quad] of sample.quad.entries()) env.quad.set(name, quad);
+            bindSample(env, sample);
             const s = evaluateSides(field, step.lhs, lhs, env, sampler);
             const t = evaluateSides(field, step.rhs, rhs, env, sampler);
             if (s.kind !== "equal" || t.kind !== "equal") {
@@ -15478,7 +15861,7 @@ server.registerTool(
     };
   }
 );
-var NOTATION = true ? "# Notation\n\nWhat SAMOSA reads, and how it reads it.\n\n## Rows\n\nSAMOSA looks for the math of a document:\n\n* LaTeX: `align`, `align*`, `aligned`, `gather`, `gather*`, `split`,\n  `equation`, `equation*`, `multline`, `eqnarray`, `displaymath`, `array`.\n* Markdown: `$$ ... $$` blocks.\n* A bare paste: every line is a row.\n\nInside a math environment, `\\\\` starts a new row and `&` is the alignment\nmarker. Both are removed before the row is parsed.\n\n## Symbols\n\nA symbol is a base letter, the accents on it, a subscript, and a label\nsuperscript. So:\n\n| Written | The symbol |\n| --- | --- |\n| `\\hat{x}_{k\\|k-1}` | one symbol, shown as x\u0302_{k\\|k-1} |\n| `\\bar\\Sigma_t` | a different symbol from `\\Sigma_t` |\n| `x` | a vector or a matrix, depending on the declarations |\n| `e` | Euler's number, unless it is subscripted |\n\nA run of letters is a product of single letter symbols: `cuv^\\top` is c\ntimes u times v transpose. The only exceptions are the known functions and\nthe functions you declared.\n\nA symbol you declared as a value is a factor, never a function, so\n`A (B + C)` and `x (y + z)` are products. An undeclared lowercase name before\na parenthesis, `f(x)`, is a call.\n\n`a \\times b` between two column vectors is the cross product, which makes\nboth of them size 3. Anywhere else `\\times` is the ordinary product.\n`a \\cdot b` between two column vectors is their inner product, and the\nordinary product anywhere else.\n\nA function takes the run of factors after it: `\\log x y` is `\\log(x y)`, with\na chip. `a/bc` is `a/(bc)`, with a chip; a number, a slash and a product, as in\n`1/2 x`, is a question, because it is written for both `x/2` and `1/(2x)`.\n\n## Scripts\n\n| Written | Read as |\n| --- | --- |\n| `A^\\top`, `A^T`, `A^{\\mathsf T}` | the transpose |\n| `A^{-1}` | the inverse |\n| `A^{-\\top}`, `A^{-T}` | the inverse transpose |\n| `A^{2}` | the square, or the power, depending on the shape |\n| `A^{1/2}`, `A^{-1/2}` | the principal square root and its inverse, numeric mode only |\n| `x^{1/3}`, `x^{-2/3}`, `x^{\\frac{3}{2}}` | a rational power of a scalar, numeric mode only; an odd root keeps the sign of a negative number, an even root of one is outside the domain |\n| `A^{-2}` | the inverse of the square, and exact |\n| `A^{1/3}` | not read for a matrix: a question, with the reason |\n| `A^\\dagger` | the pseudo inverse, numeric mode only |\n| `P^+`, `x^*` | a label, folded into the name |\n| `x_{k\\|k-1}` | part of the name |\n| `\\sqrt[k]{x}` | the k-th root, `x^{1/k}`, for a whole number k |\n| `\\begin{bmatrix} \u2026 \\end{bmatrix}` | a block matrix, the blocks are its rows |\n| `\\|A\\|_F` | the Frobenius norm |\n| `\\|A\\|` | the spectral norm, with a chip |\n| `\\|x\\|_1`, `\\|x\\|_\\infty` | the one norm and the infinity norm of a vector |\n| single bars around a matrix | the determinant, with a chip |\n| `A \\circ B` | the element wise product, with a chip; so is `\\odot`, without one |\n| an empty matrix cell | zero, with a chip |\n| `vmatrix` | the determinant |\n\n## Functions\n\n`\\exp`, `\\log`, `\\ln`, `\\sin`, `\\cos`, `\\tan`, `\\tanh`, `\\sqrt`, `\\det`,\n`\\operatorname{tr}`, `\\sigma` (the sigmoid), `\\operatorname{Var}`,\n`\\operatorname{Cov}`, and the densities `\\mathcal{N}` and `\\mathcal{U}`.\n\n`\\operatorname{Var}(g)` is `E[g g^\\top] - E[g] E[g]^\\top`, so the variance of a\nvector is its covariance matrix, and `g` can be any polynomial of the random\nvariables: `\\operatorname{Var}(A x)` and `\\operatorname{Var}(x + y)` are read\nas written. `\\operatorname{Cov}(g, h)` is `E[g h^\\top] - E[g] E[h]^\\top`. Two\nrandom variables declared apart are independent, and `x \\sim\n\\mathcal{N}(0, \\Sigma)` has mean zero.\n\nA row whose expectation is not a polynomial (say `\\mathbb{E}[\\sin x] = 0`)\ncannot be read by the quadrature. It goes through a seeded Monte Carlo\nestimate instead: the verdict is wrong when the estimate is more than six\nstandard errors from the claim, inconclusive otherwise, and never a\ncheckmark. The estimate can refute and it can fail to refute; it cannot\ncertify.\n\nA row `f ~ \\mathcal{N}(m, S)` with a Gaussian on the right is checked by its\ntwo moments, exactly: `E[f] = m` and `Var(f) = S` are evaluated by the\nrational quadrature, in the primes. The first two moments determine the law\nof a Gaussian, so the moment match is the distribution. The card says\n`the first two moments match` and lists the assumption that the left side is\na Gaussian (an affine function of one is, and SAMOSA checks that); a law\nwhose left side is not affine is not certified. Before declaring the random\nvariable with `x ~ N(mu, Sigma)`, SAMOSA cannot check the row and says so.\n\nEverything else is a symbol, unless you declared it as a function with\n`f: fn n\u21921`.\n\n## Derivatives\n\n| Written | Read as |\n| --- | --- |\n| `\\frac{\\partial f}{\\partial x}` | the gradient or the Jacobian |\n| `\\frac{\\partial^2 f}{\\partial x\\,\\partial x^\\top}` | the Hessian |\n| `\\frac{\\partial f}{\\partial x^2}` | the Hessian, for a vector x |\n| `\\nabla_x f` | the gradient |\n| `\\mathrm{d}f` | the differential |\n\nThe denominator layout is the default: the gradient of a scalar with respect\nto a vector has the shape of that vector. The numerator layout can be\nswitched on, and the two are told apart by their shapes.\n\n## Relations\n\n| Written | Read as |\n| --- | --- |\n| `=` | an identity, checked |\n| `:=`, `\\coloneqq` | a definition |\n| `=>`, `\\implies` | an implication, checked by constraint completion |\n| `\\iff` | both directions |\n| `\\propto` | proportionality, checked over the reals |\n| `\\le`, `\\ge`, `<`, `>` | not checked in v1 |\n| `\\approx` | not checked in v1 |\n\n## Declarations\n\nThe compact syntax, for the editor, the CLI and the MCP server:\n\n```\nnames : type\nnames ~ distribution\nname := latex\ndimvar = number\n```\n\nThe types are:\n\n| Type | Meaning |\n| --- | --- |\n| `n` | a column vector of size n |\n| `n\xD7m` | a matrix |\n| `scalar` | a number |\n| `pos` | a strictly positive number, over the reals |\n| `int` | an integer |\n| `fn n\u21921` | a function |\n| `sym n`, `spd n`, `psd n`, `orth n`, `rot n`, `diag n`, `triu n`, `tril n`, `skew n`, `idem n`, `proj n`, `unit n`, `stoch n`, `unitary n`, `complex n\xD7n`, `hermitian n` | a matrix with that structure |\n| `rank 3 n\xD7n` | a matrix of that rank |\n\n`orth n` is the orthogonal group O(n), the matrices whose transpose is\ntheir inverse; `rot n` is the spelling for the rotations, the orthogonal\nmatrices with determinant one.\n\n`unitary n` is a matrix with `U^\\dagger U = I` (the conjugate transpose\nis what makes it true, and SAMOSA blocks the claim `U^\\top U = I`), and\n`complex` marks a matrix with no other structure, checked in the field of\ncomplex numbers. Both live in GF(p^2), so the complex checks are exact.\n\n`ident n`, `zero n`, `ones n`, `unit n` and `stoch n` are matrices of that\nsize, so `ident n` is the n by n identity, `zero n` the zero matrix, `ones n`\nthe matrix of ones, `unit n` a unit vector and `stoch n` a stochastic matrix.\nA `pos` symbol is a strictly positive number, so over the reals the sampler\ndraws a small positive magnitude; over a finite field no number is positive,\nso there it draws a field element.\n\nThe LaTeX forms are read as well:\n\n```latex\nA, B \\in \\mathbb{R}^{n\\times n}\n\\Sigma \\succ 0\nQ^\\top Q = I\nA = A^\\top\nx \\sim \\mathcal{N}(\\mu, \\Sigma)\nf: \\mathbb{R}^n \\to \\mathbb{R}\n```\n\n## The presets\n\nOne click of a preset fills the declarations. Every preset is editable, and\nediting one does not change the others.\n\n| Preset | The symbols |\n| --- | --- |\n| Kalman (Thrun) | A, B, C, \u03A3\u0304, Q as the measurement noise, R as the process noise |\n| Kalman (H, P, R) | the same, in the other convention |\n| Linear regression | X, y, w and the normal equations |\n| Logistic regression | X, w, b and the sigmoid |\n| MLP backprop | one hidden layer, W1, W2 and the deltas |\n| Attention | Q, K, V and the scaled scores |\n| Gaussian conditioning | the blocks of a joint Gaussian |\n| LQR | the Riccati recursion |\n| PCA | the covariance and its eigen decomposition |\n" : (() => {
+var NOTATION = true ? "# Notation\n\nWhat SAMOSA reads, and how it reads it.\n\n## Rows\n\nSAMOSA looks for the math of a document:\n\n* LaTeX: `align`, `align*`, `aligned`, `gather`, `gather*`, `split`,\n  `equation`, `equation*`, `multline`, `eqnarray`, `displaymath`, `array`.\n* Markdown: `$$ ... $$` blocks.\n* A bare paste: every line is a row.\n\nInside a math environment, `\\\\` starts a new row and `&` is the alignment\nmarker. Both are removed before the row is parsed.\n\n## Symbols\n\nA symbol is a base letter, the accents on it, a subscript, and a label\nsuperscript. So:\n\n| Written | The symbol |\n| --- | --- |\n| `\\hat{x}_{k\\|k-1}` | one symbol, shown as x\u0302_{k\\|k-1} |\n| `\\bar\\Sigma_t` | a different symbol from `\\Sigma_t` |\n| `x` | a vector or a matrix, depending on the declarations |\n| `e` | Euler's number, unless it is subscripted |\n\nA run of letters is a product of single letter symbols: `cuv^\\top` is c\ntimes u times v transpose. The only exceptions are the known functions and\nthe functions you declared.\n\nA symbol you declared as a value is a factor, never a function, so\n`A (B + C)` and `x (y + z)` are products. An undeclared lowercase name before\na parenthesis, `f(x)`, is a call.\n\n`a \\times b` between two column vectors is the cross product, which makes\nboth of them size 3. Anywhere else `\\times` is the ordinary product.\n`a \\cdot b` between two column vectors is their inner product, and the\nordinary product anywhere else.\n\nA function takes the run of factors after it: `\\log x y` is `\\log(x y)`, with\na chip. `a/bc` is `a/(bc)`, with a chip; a number, a slash and a product, as in\n`1/2 x`, is a question, because it is written for both `x/2` and `1/(2x)`.\n\n## Scripts\n\n| Written | Read as |\n| --- | --- |\n| `A^\\top`, `A^T`, `A^{\\mathsf T}` | the transpose |\n| `A^{-1}` | the inverse |\n| `A^{-\\top}`, `A^{-T}` | the inverse transpose |\n| `A^{2}` | the square, or the power, depending on the shape |\n| `A^{1/2}`, `A^{-1/2}` | the principal square root and its inverse, numeric mode only |\n| `x^{1/3}`, `x^{-2/3}`, `x^{\\frac{3}{2}}` | a rational power of a scalar, numeric mode only; an odd root keeps the sign of a negative number, an even root of one is outside the domain |\n| `A^{-2}` | the inverse of the square, and exact |\n| `A^{1/3}` | not read for a matrix: a question, with the reason |\n| `A^\\dagger` | the pseudo inverse, numeric mode only |\n| `x^n`, `a^{k+1}`, `(1+x)^i` | a power, when the base is declared, defined, or written without a script in the same row (then with a chip) |\n| `x^n` with x nowhere else | a name, with a chip |\n| `P^+`, `x^*`, `V^\\pi`, `x^{(i)}` | a label, folded into the name; under a sum over i, `x^{(i)}` is the i-th one |\n| `x_i`, `x_{i+1}`, `A_{ij}` under a sum | a component when x or A is declared, and otherwise a family with a value for every index |\n| `n` in `\\sum_{i=1}^n`, `A: n\xD7n`, `x^n` | a whole number, the size of the instance, wherever it is written |\n| `x_{k\\|k-1}` | part of the name |\n| `\\sqrt[k]{x}` | the k-th root, `x^{1/k}`, for a whole number k |\n| `\\begin{bmatrix} \u2026 \\end{bmatrix}` | a block matrix, the blocks are its rows |\n| `\\|A\\|_F` | the Frobenius norm |\n| `\\|A\\|` | the spectral norm, with a chip |\n| `\\|x\\|_1`, `\\|x\\|_\\infty` | the one norm and the infinity norm of a vector |\n| single bars around a matrix | the determinant, with a chip |\n| `A \\circ B` | the element wise product, with a chip; so is `\\odot`, without one |\n| an empty matrix cell | zero, with a chip |\n| `vmatrix` | the determinant |\n\n## Functions\n\n`\\exp`, `\\log`, `\\ln`, `\\sin`, `\\cos`, `\\tan`, `\\tanh`, `\\sqrt`, `\\det`,\n`\\operatorname{tr}`, `\\sigma` (the sigmoid), `\\operatorname{Var}`,\n`\\operatorname{Cov}`, `\\binom{n}{k}` and `n!` of whole numbers, and the densities `\\mathcal{N}` and `\\mathcal{U}`.\n\n`\\operatorname{Var}(g)` is `E[g g^\\top] - E[g] E[g]^\\top`, so the variance of a\nvector is its covariance matrix, and `g` can be any polynomial of the random\nvariables: `\\operatorname{Var}(A x)` and `\\operatorname{Var}(x + y)` are read\nas written. `\\operatorname{Cov}(g, h)` is `E[g h^\\top] - E[g] E[h]^\\top`. Two\nrandom variables declared apart are independent, and `x \\sim\n\\mathcal{N}(0, \\Sigma)` has mean zero.\n\nA row whose expectation is not a polynomial (say `\\mathbb{E}[\\sin x] = 0`)\ncannot be read by the quadrature. It goes through a seeded Monte Carlo\nestimate instead: the verdict is wrong when the estimate is more than six\nstandard errors from the claim, inconclusive otherwise, and never a\ncheckmark. The estimate can refute and it can fail to refute; it cannot\ncertify.\n\nA row `f ~ \\mathcal{N}(m, S)` with a Gaussian on the right is checked by its\ntwo moments, exactly: `E[f] = m` and `Var(f) = S` are evaluated by the\nrational quadrature, in the primes. The first two moments determine the law\nof a Gaussian, so the moment match is the distribution. The card says\n`the first two moments match` and lists the assumption that the left side is\na Gaussian (an affine function of one is, and SAMOSA checks that); a law\nwhose left side is not affine is not certified. Before declaring the random\nvariable with `x ~ N(mu, Sigma)`, SAMOSA cannot check the row and says so.\n\nEverything else is a symbol, unless you declared it as a function with\n`f: fn n\u21921`.\n\n## Derivatives\n\n| Written | Read as |\n| --- | --- |\n| `\\frac{\\partial f}{\\partial x}` | the gradient or the Jacobian |\n| `\\frac{\\partial^2 f}{\\partial x\\,\\partial x^\\top}` | the Hessian |\n| `\\frac{\\partial f}{\\partial x^2}` | the Hessian, for a vector x |\n| `\\nabla_x f` | the gradient |\n| `\\mathrm{d}f` | the differential |\n\nThe denominator layout is the default: the gradient of a scalar with respect\nto a vector has the shape of that vector. The numerator layout can be\nswitched on, and the two are told apart by their shapes.\n\n## Relations\n\n| Written | Read as |\n| --- | --- |\n| `=` | an identity, checked |\n| `:=`, `\\coloneqq` | a definition |\n| `=>`, `\\implies` | an implication, checked by constraint completion |\n| `\\iff` | both directions |\n| `\\propto` | proportionality, checked over the reals |\n| `\\le`, `\\ge`, `<`, `>` | not checked in v1 |\n| `\\approx` | not checked in v1 |\n\n## Declarations\n\nThe compact syntax, for the editor, the CLI and the MCP server:\n\n```\nnames : type\nnames ~ distribution\nname := latex\ndimvar = number\n```\n\nThe types are:\n\n| Type | Meaning |\n| --- | --- |\n| `n` | a column vector of size n |\n| `n\xD7m` | a matrix |\n| `scalar` | a number |\n| `pos` | a strictly positive number, over the reals |\n| `int` | an integer |\n| `fn n\u21921` | a function |\n| `sym n`, `spd n`, `psd n`, `orth n`, `rot n`, `diag n`, `triu n`, `tril n`, `skew n`, `idem n`, `proj n`, `unit n`, `stoch n`, `unitary n`, `complex n\xD7n`, `hermitian n` | a matrix with that structure |\n| `rank 3 n\xD7n` | a matrix of that rank |\n\n`orth n` is the orthogonal group O(n), the matrices whose transpose is\ntheir inverse; `rot n` is the spelling for the rotations, the orthogonal\nmatrices with determinant one.\n\n`unitary n` is a matrix with `U^\\dagger U = I` (the conjugate transpose\nis what makes it true, and SAMOSA blocks the claim `U^\\top U = I`), and\n`complex` marks a matrix with no other structure, checked in the field of\ncomplex numbers. Both live in GF(p^2), so the complex checks are exact.\n\n`ident n`, `zero n`, `ones n`, `unit n` and `stoch n` are matrices of that\nsize, so `ident n` is the n by n identity, `zero n` the zero matrix, `ones n`\nthe matrix of ones, `unit n` a unit vector and `stoch n` a stochastic matrix.\nA `pos` symbol is a strictly positive number, so over the reals the sampler\ndraws a small positive magnitude; over a finite field no number is positive,\nso there it draws a field element.\n\nThe LaTeX forms are read as well:\n\n```latex\nA, B \\in \\mathbb{R}^{n\\times n}\n\\Sigma \\succ 0\nQ^\\top Q = I\nA = A^\\top\nx \\sim \\mathcal{N}(\\mu, \\Sigma)\nf: \\mathbb{R}^n \\to \\mathbb{R}\n```\n\n## The presets\n\nOne click of a preset fills the declarations. Every preset is editable, and\nediting one does not change the others.\n\n| Preset | The symbols |\n| --- | --- |\n| Kalman (Thrun) | A, B, C, \u03A3\u0304, Q as the measurement noise, R as the process noise |\n| Kalman (H, P, R) | the same, in the other convention |\n| Linear regression | X, y, w and the normal equations |\n| Logistic regression | X, w, b and the sigmoid |\n| MLP backprop | one hidden layer, W1, W2 and the deltas |\n| Attention | Q, K, V and the scaled scores |\n| Gaussian conditioning | the blocks of a joint Gaussian |\n| LQR | the Riccati recursion |\n| PCA | the covariance and its eigen decomposition |\n" : (() => {
   try {
     return readFileSync(resolve(process.cwd(), "docs/NOTATION.md"), "utf8");
   } catch {

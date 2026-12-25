@@ -123,7 +123,8 @@ export function degreeInVar(node: Node, name: string): number {
         case 'div':
           return Infinity;
         case 'pow': {
-          const k = node.args[1]?.k === 'num' ? node.args[1].value.n : 2;
+          const k = node.args[1]?.k === 'num' ? node.args[1].value.n : Infinity;
+          if (degreeInVar(node.args[0], name) === 0 && degreeInVar(node.args[1], name) === 0) return 0;
           return degreeInVar(node.args[0], name) * k;
         }
         case 'T':

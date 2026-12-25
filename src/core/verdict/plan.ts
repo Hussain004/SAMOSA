@@ -3,7 +3,7 @@
  */
 import type { Node } from '../ir.ts';
 import type { Step } from './types.ts';
-import type { TypeContext } from '../types.ts';
+import { isWholeNode, type TypeContext } from '../types.ts';
 import { sampledNames } from './shared.ts';
 
 export type Plan = 'exact' | 'numeric' | 'unchecked';
@@ -45,7 +45,7 @@ export function isRational(node: Node, ctx: TypeContext, defs: Map<string, Node>
       // complex exact mode supplies; numeric mode never runs these rows
       if (node.op === 'dagger' || node.op === 'conj') return node.args.every((a) => isRational(a, ctx, defs, seen));
       // a fractional power is a root, which GF(p) has not either
-      if (node.op === 'pow' && node.args[1]?.k === 'num' && node.args[1].value.d !== 1) return false;
+      if (node.op === 'pow' && node.args[1] && !isWholeNode(ctx, node.args[1])) return false;
       return node.args.every((a) => isRational(a, ctx, defs, seen));
     }
     case 'call': {
@@ -57,7 +57,9 @@ export function isRational(node: Node, ctx: TypeContext, defs: Map<string, Node>
         node.fn === 'trace' ||
         node.fn === 'var' ||
         node.fn === 'cov' ||
-        node.fn === 'conj'
+        node.fn === 'conj' ||
+        node.fn === 'binom' ||
+        node.fn === 'factorial'
       );
     }
     case 'deriv':
@@ -99,8 +101,21 @@ export function cornerCount(step: Step, ctx: TypeContext, defs: Map<string, Node
 }
 
 
-export function sizeSettings(dimVars: string[]): Map<string, number>[] {
+/**
+ * The sizes a step is tried at.
+ *
+ * A row that uses a size as a number, `\sum_{i=1}^n i = n(n+1)/2`, is a claim
+ * about every n, and a wrong formula can agree at three of them. Those rows
+ * are tried at twelve: a polynomial in n of a degree below twelve that is
+ * right at twelve sizes is right.
+ */
+export function sizeSettings(dimVars: string[], counted = false): Map<string, number>[] {
   if (dimVars.length === 0) return [new Map()];
+  if (counted) {
+    // each step is coprime to 12, so every size takes all twelve values
+    const steps = [1, 5, 7, 11];
+    return Array.from({ length: 12 }, (_, t) => new Map(dimVars.map((v, i) => [v, 2 + ((t * steps[i % 4] + i) % 12)])));
+  }
   if (dimVars.length === 1) {
     return [2, 3, 4].map((n) => new Map([[dimVars[0], n]]));
   }

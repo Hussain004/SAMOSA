@@ -56,7 +56,11 @@ a chip. `a/bc` is `a/(bc)`, with a chip; a number, a slash and a product, as in
 | `A^{-2}` | the inverse of the square, and exact |
 | `A^{1/3}` | not read for a matrix: a question, with the reason |
 | `A^\dagger` | the pseudo inverse, numeric mode only |
-| `P^+`, `x^*` | a label, folded into the name |
+| `x^n`, `a^{k+1}`, `(1+x)^i` | a power, when the base is declared, defined, or written without a script in the same row (then with a chip) |
+| `x^n` with x nowhere else | a name, with a chip |
+| `P^+`, `x^*`, `V^\pi`, `x^{(i)}` | a label, folded into the name; under a sum over i, `x^{(i)}` is the i-th one |
+| `x_i`, `x_{i+1}`, `A_{ij}` under a sum | a component when x or A is declared, and otherwise a family with a value for every index |
+| `n` in `\sum_{i=1}^n`, `A: n×n`, `x^n` | a whole number, the size of the instance, wherever it is written |
 | `x_{k\|k-1}` | part of the name |
 | `\sqrt[k]{x}` | the k-th root, `x^{1/k}`, for a whole number k |
 | `\begin{bmatrix} … \end{bmatrix}` | a block matrix, the blocks are its rows |
@@ -72,7 +76,7 @@ a chip. `a/bc` is `a/(bc)`, with a chip; a number, a slash and a product, as in
 
 `\exp`, `\log`, `\ln`, `\sin`, `\cos`, `\tan`, `\tanh`, `\sqrt`, `\det`,
 `\operatorname{tr}`, `\sigma` (the sigmoid), `\operatorname{Var}`,
-`\operatorname{Cov}`, and the densities `\mathcal{N}` and `\mathcal{U}`.
+`\operatorname{Cov}`, `\binom{n}{k}` and `n!` of whole numbers, and the densities `\mathcal{N}` and `\mathcal{U}`.
 
 `\operatorname{Var}(g)` is `E[g g^\top] - E[g] E[g]^\top`, so the variance of a
 vector is its covariance matrix, and `g` can be any polynomial of the random

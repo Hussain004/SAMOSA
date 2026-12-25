@@ -14,7 +14,7 @@ import { IDENTITIES } from '../../corpus/cookbook/identities.ts';
 import { createContext, inferType } from './types.ts';
 import { collectDimVarsFor } from './dims.ts';
 import { sizeSettings, isRational } from './verdict/plan.ts';
-import { sampleFor, sampledNames } from './verdict/shared.ts';
+import { sampleFor, bindSample, sampledNames } from './verdict/shared.ts';
 import { evaluateSides } from './verdict/sides.ts';
 import { GFpField } from './fields/gfp.ts';
 import { Sampler } from './sample.ts';
@@ -311,8 +311,7 @@ export function identifyRule(parsed: Source, step: Step, spent: { n: number }): 
               matched = false;
               break;
             }
-            for (const [name, value] of sample.values.entries()) env.values.set(name, value);
-            for (const [name, quad] of sample.quad.entries()) env.quad.set(name, quad);
+            bindSample(env, sample);
             const s = evaluateSides(field, step.lhs, lhs, env, sampler);
             const t = evaluateSides(field, step.rhs, rhs, env, sampler);
             if (s.kind !== 'equal' || t.kind !== 'equal') {

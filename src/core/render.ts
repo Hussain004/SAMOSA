@@ -62,6 +62,8 @@ export function renderNode(node: Node): string {
 const COMMANDS = new Set(['det', 'exp', 'log', 'ln', 'sin', 'cos', 'tan', 'tanh', 'sinh', 'cosh', 'min', 'max']);
 
 function renderCall(fn: string, args: string[]): string {
+  if (fn === 'binom') return `\\binom{${args[0]}}{${args[1]}}`;
+  if (fn === 'factorial') return `\\left(${args[0]}\\right)!`;
   if (fn === 'sqrt') return `\\sqrt{${args[0]}}`;
   if (fn === 'norm1') return `\\left\\|${args[0]}\\right\\|_1`;
   if (fn === 'normInf') return `\\left\\|${args[0]}\\right\\|_{\\infty}`;

@@ -13,48 +13,27 @@ import {
   type Mat,
 } from '../linalg.ts';
 import { Sampler } from '../sample.ts';
-import type { Node } from '../ir.ts';
+import type { EvalEnv } from '../evaluate.ts';
+import { childrenOf, type Node } from '../ir.ts';
+import { indexedName, memberName, mentionsIndex } from '../indices.ts';
 import {
   dimSizeOf,
+  isWhole,
+  type SymbolInfo,
   type TypeContext,
 } from '../types.ts';
 import type { Step, Counterexample } from './types.ts';
 import { collectDimVarsFor } from '../dims.ts';
 import { GAUSS7, type QuadVar } from '../quadrature.ts';
+import { isGFp2Field } from '../fields/gfp2.ts';
 import { isGFpField } from '../fields/gfp.ts';
 import type { Prop } from '../decl.ts';
 import { isMatrixVal, isScalarVal, scalar, type Val } from '../value.ts';
 import { DEFAULT_FUNCTIONS } from '../parse.ts';
 export function collectSymbols(node: Node | undefined, into: Set<string>): void {
   if (!node) return;
-  switch (node.k) {
-    case 'sym':
-      into.add(node.name);
-      return;
-    case 'num':
-      return;
-    case 'op':
-    case 'call':
-      for (const a of node.args) collectSymbols(a, into);
-      return;
-    case 'deriv':
-      collectSymbols(node.f, into);
-      for (const w of node.wrt) collectSymbols(w, into);
-      return;
-    case 'expect':
-      for (const a of node.args) collectSymbols(a, into);
-      return;
-    case 'bigop':
-      collectSymbols(node.lo ?? undefined, into);
-      collectSymbols(node.hi ?? undefined, into);
-      collectSymbols(node.body, into);
-      return;
-    case 'block':
-      for (const row of node.rows) for (const cell of row) collectSymbols(cell, into);
-      return;
-    case 'raw':
-      return;
-  }
+  if (node.k === 'sym') into.add(node.name);
+  for (const child of childrenOf(node)) collectSymbols(child, into);
 }
 
 /**
@@ -156,7 +135,7 @@ export function defNameOf(lhs: Node | undefined, ctx: TypeContext): string | und
     const decl = ctx.decls.get(lhs.fn);
     if (decl && decl.kind === 'function') return lhs.fn;
     // tr, det and the rest are functions, not variables
-    if (DEFAULT_FUNCTIONS.has(lhs.fn) || /^(normal|uniform)Density$|^norm(1|Inf)$/.test(lhs.fn)) return undefined;
+    if (DEFAULT_FUNCTIONS.has(lhs.fn) || /^(normal|uniform)Density$|^norm(1|Inf)$|^(factorial|binom)$/.test(lhs.fn)) return undefined;
     return lhs.fn;
   }
   return undefined;
@@ -268,8 +247,8 @@ export function sampledNames(step: Step, defs: Map<string, Node>, free: Set<stri
   // a component names its parent: `x_i` is read from `x`, so the parent
   // must be sampled even though the row never writes it out
   for (const name of [...names]) {
-    const cut = name.indexOf('_');
-    if (cut > 0) names.add(name.slice(0, cut));
+    const parts = indexedName(name);
+    if (parts) names.add(parts.base);
   }
   return [...names].filter((name) => !(defs.has(name) && !free.has(name)));
 }
@@ -284,9 +263,10 @@ export function sampleFor<T>(
   sampler: Sampler<T>,
   free: Set<string> = new Set(),
   variety = 0,
-): { values: Map<string, Val<T>>; quad: Map<string, QuadVar<any>> } | 'unknown' {
+): Sample<T> | 'unknown' {
   const values = new Map<string, Val<T>>();
   const quad = new Map<string, QuadVar<any>>();
+  const ints = new Map<string, number>();
   const names = sampledNames(step, defs, free);
   const pegs = new Map(names.map((n, i) => [n, i]));
 
@@ -361,33 +341,107 @@ export function sampleFor<T>(
       quad.set(name, { name, mean, root, dim: size, rule: GAUSS7 });
       continue;
     }
-    if (info.ty.t === 'scalar') {
-      const value = info.props.some((p) => p === 'pos')
-        ? sampler.samplePositiveScalar()
-        : sampler.sampleScalar(variety, peg);
-      values.set(name, scalar(value));
+    if (info.ty.t === 'scalar' && isWhole(ctx, name)) {
+      const size = dimSizeOf(ctx, { v: name }, setting);
+      ints.set(name, size);
+      values.set(name, scalar(sampler.field.fromRational(size, 1)));
       continue;
     }
-    if (info.ty.t !== 'mat') continue;
+    const constant = info.ty.t === 'scalar' && !ctx.decls.has(name) ? constantValue(sampler.field, name) : null;
+    if (constant) {
+      values.set(name, constant);
+      continue;
+    }
+    const drawn = instance(name, info, variety, peg);
+    if (drawn === 'unknown') return 'unknown';
+    if (drawn) values.set(name, drawn);
+  }
+
+  /** One random instance of a scalar or a matrix symbol; null for a function. */
+  function instance(name: string, info: SymbolInfo, corner: number, peg: number): Val<T> | 'unknown' | null {
+    if (info.ty.t === 'scalar') {
+      return scalar(
+        info.props.some((p) => p === 'pos') ? sampler.samplePositiveScalar() : sampler.sampleScalar(corner, peg),
+      );
+    }
+    if (info.ty.t !== 'mat') return null;
     const r = dimSizeOf(ctx, info.ty.r, setting);
     const c = dimSizeOf(ctx, info.ty.c, setting);
     // A structure that is singular by construction (a rank deficient
     // idempotent, for instance) never passes a singular rejection, so the
     // rejection is skipped for it and the engine relies on the domain error
     // of a step that actually inverts one (review 5.4).
-    const forced = singularByDesign(info.props, r, c, (variety >> peg) & 1);
-    let placed = false;
+    const forced = singularByDesign(info.props, r, c, (corner >> peg) & 1);
     for (let attempt = 0; attempt < 20; attempt++) {
-      const val = sampler.sample({ name, r, c, props: info.props, variety: (variety >> peg) & 1 });
+      const val = sampler.sample({ name, r, c, props: info.props, variety: (corner >> peg) & 1 });
       if (!val) continue;
       if (val.k === 'm' && !forced && isSingular(sampler.field, val.m)) continue;
-      values.set(name, val);
-      placed = true;
-      break;
+      return val;
     }
-    if (!placed) return 'unknown';
+    return 'unknown';
   }
-  return { values, quad };
+
+  // Under a sum over i, x_i is a family: every member is an instance of its
+  // own, drawn when the sum gets to it. A member the row writes out, the x_1
+  // in x_1 + x_2, is that one. The name itself has no value there, so a
+  // family can never be taken for a constant.
+  const written = new Map(names.map((name) => [memberName(name, () => undefined), name]));
+  for (const name of names) if (!isFreeIn(step, defs, name)) values.delete(name);
+  let members = 0;
+  const draw = (name: string, key: string): Val<T> | null => {
+    const known = values.get(written.get(key) ?? key);
+    if (known) return known;
+    const info = ctx.symbols.get(name);
+    const parent = ctx.symbols.get(indexedName(name)?.base ?? '');
+    // a row or a column of a matrix: the notation does not say which
+    if (!info || (parent?.ty.t === 'mat' && !ctx.decls.has(name))) return null;
+    const val = instance(name, info, variety, members++ % 3);
+    if (!val || val === 'unknown') return null;
+    values.set(key, val);
+    return val;
+  };
+  return { values, quad, ints, draw };
+}
+
+/** One instance of the symbols of a step, and the way to draw more of a family. */
+export interface Sample<T> {
+  values: Map<string, Val<T>>;
+  quad: Map<string, QuadVar<any>>;
+  /** the symbols that are whole numbers here: the sizes */
+  ints: Map<string, number>;
+  /** the value of one member of an indexed family, the same one every time */
+  draw: (name: string, key: string) => Val<T> | null;
+}
+
+/** Puts a sampled instance in the environment the evaluator reads. */
+export function bindSample<T>(env: EvalEnv<T>, sample: Sample<T>): void {
+  for (const [name, value] of sample.values) env.values.set(name, value);
+  for (const [name, value] of sample.quad) env.quad.set(name, value);
+  for (const [name, value] of sample.ints) env.ints.set(name, value);
+  env.draw = sample.draw;
+}
+
+/**
+ * The value of e and of pi, over the reals. A finite field has neither, and a
+ * random element is the honest stand in there: both are transcendental, so a
+ * rational identity that holds for them holds for every value.
+ */
+function constantValue<T>(field: Field<T>, name: string): Val<T> | null {
+  if (isGFpField(field) || isGFp2Field(field)) return null;
+  if (name === 'e') return scalar(field.exp(field.one));
+  if (name === '\\pi') return scalar(field.pi);
+  return null;
+}
+
+/** Does this name occur anywhere outside the sum that binds its index? */
+function isFreeIn(step: Step, defs: Map<string, Node>, name: string): boolean {
+  if (!indexedName(name)) return true;
+  const visit = (node: Node, bound: Set<string>): boolean => {
+    if (node.k === 'sym') return node.name === name && !mentionsIndex(name, (letter) => bound.has(letter));
+    const inner = node.k === 'bigop' ? new Set([...bound, node.idx]) : bound;
+    return childrenOf(node).some((child) => visit(child, inner));
+  };
+  return [...stepNodes(step), ...defs.values()].some((node) => visit(node, new Set()));
 }
 
 /** The names a step samples: its own, plus the free names of its definitions. */
@@ -397,6 +451,10 @@ export function collectAssumptions(ctx: TypeContext, step: Step): string[] {
   for (const name of step.symbols) {
     const info = ctx.symbols.get(name);
     if (!info) continue;
+    if (isWhole(ctx, name)) {
+      out.add(`${info.display || name} is a whole number, checked at the sizes listed and not for every one`);
+      continue;
+    }
     if (info.assumption) out.add(info.assumption);
     const props = info.props
       .map((p) => (typeof p === 'string' ? PROP_WORDS[p] : p && 'rank' in p ? `of rank ${p.rank}` : null))

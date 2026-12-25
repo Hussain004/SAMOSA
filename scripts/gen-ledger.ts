@@ -67,6 +67,26 @@ const DATED: Array<{ date: string; version: string; title: string; quote: string
     quote:
       '`5! = 5`, `|A| = A`, `A \\oslash B = A \\odot B` and `x \\ast y = xy` were checkmarks.',
   },
+  {
+    date: '2026-12-25',
+    version: 'unreleased',
+    title: 'an indexed symbol taken for a constant',
+    quote:
+      'An indexed symbol under a sum was a constant unless its parent was declared, so `\\sum_{i=1}^3 x_i = 3 x_i` and `\\sum_i a_i b_i = \\frac{1}{3} \\sum_i a_i \\sum_i b_i` were checkmarks.',
+  },
+  {
+    date: '2026-12-25',
+    version: 'unreleased',
+    title: 'a power under a sum read as a name',
+    quote: '`\\sum_{i=1}^3 x^i = 3 x^i` was a checkmark',
+  },
+  {
+    date: '2026-12-25',
+    version: 'unreleased',
+    title: 'the fourth symbol was always positive',
+    quote:
+      'In numeric mode the fourth symbol of a row and every one after it was always positive, so `a + b + c + \\sqrt{x^2} = a + b + c + x` held.',
+  },
 ];
 
 const flatChangelog = changelog.replace(/\s+/g, ' ');

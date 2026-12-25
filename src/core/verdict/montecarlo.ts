@@ -22,7 +22,7 @@ import type { TypeContext } from '../types.ts';
 import type { Node } from '../ir.ts';
 import type { Mat } from '../linalg.ts';
 import type { Val } from '../value.ts';
-import { collectSymbols, freeVariables, sampleFor, settingKey } from './shared.ts';
+import { collectSymbols, freeVariables, sampleFor, bindSample, settingKey } from './shared.ts';
 import { degreeInVar } from '../quadrature.ts';
 import { sizeSettings } from './plan.ts';
 import { evalNode, makeEnv } from '../evaluate.ts';
@@ -304,8 +304,7 @@ export function checkMonteCarlo(
     env.sizes = new Map(setting);
     const sampled = sampleFor(ctx, step, defs, setting, sampler, freeVariables(step), 0);
     if (sampled === 'unknown') return failure('SAMOSA could not sample an instance for the Monte Carlo check');
-    for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-    for (const [name, quad] of sampled.quad.entries()) env.quad.set(name, quad);
+    bindSample(env, sampled);
 
     // estimate each expectation in the row, at this instance
     const estimates = new Map<Node, ExpectationEstimate>();

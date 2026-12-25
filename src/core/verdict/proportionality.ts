@@ -13,7 +13,7 @@ import {
   collectDimVars,
   collectAssumptions,
   collectSymbols,
-  sampleFor,
+  sampleFor, bindSample,
   settingKey,
 } from './shared.ts';
 import { sizeSettings } from './plan.ts';
@@ -60,7 +60,7 @@ export function checkProportionality(
         annotation: step.annotation,
       };
     }
-    for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
+    bindSample(env, sampled);
 
     // the variable the proportionality is taken in
     const name = variable ?? guessProportionalityVariable(step, ctx);

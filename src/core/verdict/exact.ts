@@ -4,8 +4,9 @@
 import { P1, P2, GFpField } from '../fields/gfp.ts';
 import { P1_2, P2_2, GFp2Field } from '../fields/gfp2.ts';
 import { rowUsesComplexNumbers } from './plan.ts';
-import { degreeOf, type TypeContext } from '../types.ts';
+import { degreeOf, isWhole, type TypeContext } from '../types.ts';
 import type { Node } from '../ir.ts';
+import { countsWithSize } from '../dims.ts';
 import type { Field } from '../fields/types.ts';
 import type { GFp2 } from '../fields/gfp2.ts';
 import { Sampler } from '../sample.ts';
@@ -17,6 +18,8 @@ import {
   collectSymbols,
   freeVariables,
   sampleFor,
+  bindSample,
+  stepNodes,
   buildCounterexample,
   settingKey,
   hasExpectation,
@@ -39,7 +42,7 @@ export function checkExact(
   card: GuaranteeCard,
 ): StepResult {
   const dimVars = collectDimVars(ctx, step, defs);
-  const settings = sizeSettings(dimVars);
+  const settings = sizeSettings(dimVars, countsWithSize(ctx, stepNodes(step), defs));
   // a derivation with complex numbers runs in GF(p^2), where the two primes
   // are the two that are congruent to 3 modulo 4
   const complex = rowUsesComplexNumbers(ctx, step);
@@ -187,7 +190,9 @@ export function checkExact(
   const stepSymbols = new Set<string>();
   collectSymbols(step.lhs, stepSymbols);
   collectSymbols(step.rhs, stepSymbols);
-  if (worstDegree === 0 && stepSymbols.size > 0) {
+  // a size and an index are not sampled either: they were tried as listed
+  const sampled = [...stepSymbols].some((name) => !isWhole(ctx, name) && !ctx.indices.has(name));
+  if (worstDegree === 0 && sampled) {
     const message =
       'the degree bound of this step came out as 0 although symbols were sampled, which is an engine gap; SAMOSA claims nothing here';
     return {
@@ -259,8 +264,7 @@ export function runExactTrial<T>(
   if (sampled === 'unknown') {
     return { kind: 'unknown', message: 'SAMOSA could not sample an instance of these objects' };
   }
-  for (const [name, value] of sampled.values.entries()) env.values.set(name, value);
-  for (const [name, quadVar] of sampled.quad.entries()) env.quad.set(name, quadVar);
+  bindSample(env, sampled);
 
   const sides = evaluateSides(field, step.lhs!, step.rhs!, env, sampler);
   if (sides.kind === 'unknown') {

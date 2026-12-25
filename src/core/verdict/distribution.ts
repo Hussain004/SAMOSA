@@ -15,7 +15,7 @@
  */
 
 import { inferType } from '../types.ts';
-import { sampleFor } from './shared.ts';
+import { bindSample, sampleFor } from './shared.ts';
 import { collectDimVarsFor } from '../dims.ts';
 import { dimSizeOf } from '../types.ts';
 import { sizeSettings } from './plan.ts';
@@ -105,7 +105,7 @@ function isAffineIn(lhs: Node, rv: string, rvTy: { t: string; r?: import('../dec
     const env = makeEnv(field, rng);
     env.defs = defs;
     env.sizes = new Map(setting);
-    env.quad = sampled.quad;
+    bindSample(env, sampled);
     const draw = (): Val<number> => {
       if (rvTy.t === 'mat') {
         const r = rvTy.r ? dimSizeOf(ctx, rvTy.r, setting) : 1;
