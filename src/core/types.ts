@@ -275,6 +275,12 @@ export function dimLabel(ctx: TypeContext, d: Dim): string {
   return ctx.dims.find(d.v);
 }
 
+/** A chip for a reading the parser had to choose; a node is typed many times, and says it once. */
+function addNote(ctx: TypeContext, message: string, span: Span): void {
+  if (ctx.chips.some((c) => c.id === 'reading' && c.message === message)) return;
+  ctx.chips.push({ id: 'reading', message, span });
+}
+
 const CONSTANTS = new Set(['e', 'pi', '\\pi', 'i', 'j']);
 
 /**
@@ -284,6 +290,7 @@ const CONSTANTS = new Set(['e', 'pi', '\\pi', 'i', 'j']);
  * the heuristics. Every heuristic leaves a chip behind.
  */
 export function inferType(ctx: TypeContext, node: Node): Ty {
+  if (node.note) addNote(ctx, node.note, node.span);
   switch (node.k) {
     case 'num':
       return { t: 'scalar' };

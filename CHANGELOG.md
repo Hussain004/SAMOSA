@@ -10,6 +10,9 @@ SAMOSA-Bench v0: the auditor's report card.
 
 ### Fixed
 
+- A function name was read as a variable when its argument had no parentheses, so `\log 6 = 3 \log 2`, `\exp[2x] = 2\exp[x]` and `\log|xy| = |x| \log|y|` came back as checkmarks, and `\sin^2 x + \cos^2 x = 1` as a cross. A known function always takes an argument now: a number, bars, square brackets, or the run of factors after it, with a chip when that run was a choice. `\sin^2 x`, `\log_2 x` and `\operatorname{tr}[A B]` are read; `\sin^{-1}` and an operator the engine does not know are questions.
+- `\lambda (A + B)` and `\sigma (a + b)` are products when the symbol was declared as a value. They were calls to an unknown function.
+- Opening the card of a wrong step could take twenty seconds. The residual fit solved the same system on up to 56 choices of equations; one is enough.
 - An implication's checkmark carried no degree and no bound. It is priced now, from the degree of the premise solved for the pivot by Cramer's rule, and the card shows both.
 - A checkmark without a filled guarantee card leaves `check` as a question, never as a receipt with blanks: `hasGuarantee` is the guard, and `tests/guarantee.test.ts` holds every corpus to it.
 - The app no longer goes blank when the spot the bug game or a Menu pick loads a shorter derivation. The hover line was placed at a position from the previous report, past the end of the new text, and the next edit crashed the editor. A race, so CI passed by luck.

@@ -321,6 +321,17 @@ const RELATION_COMMANDS: Record<string, Relation> = {
   independent: 'other',
 };
 
+/** The Greek letters that are nearly always a coefficient, never a function. */
+const COEFFICIENTS = new Set([
+  'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'varepsilon', 'eta', 'theta',
+  'kappa', 'lambda', 'nu', 'rho', 'tau', 'omega',
+]);
+
+/** Commands that end the unbracketed argument of a function: `\sin x \cos y`. */
+const ARGUMENT_ENDS = new Set([
+  'operatorname', 'mathrm', 'mathbb', 'frac', 'dfrac', 'tfrac', 'sum', 'prod', 'int', 'nabla', 'partial',
+]);
+
 /** Commands that stop implicit multiplication (they are not operands). */
 const NON_OPERAND_COMMANDS = new Set([
   ...Object.keys(RELATION_COMMANDS),
@@ -842,6 +853,11 @@ export class Parser {
           const inner = new Parser(sup.tokens, '', this.opts).parseExpression();
           return { k: 'call', fn: 'exp', args: [inner], span: { from: t.from, to: sup.span.to } };
         }
+        // `tr[A B]`, `log 6` and `det^2(A)`: a function the engine knows is
+        // never a variable of that name
+        if (t.value.length > 1 && t.value !== 'sigma' && DEFAULT_FUNCTIONS.has(t.value) && !this.isDeclared(t.value)) {
+          return this.parseFunction(t.value, t.from);
+        }
         const sym = this.makeSym([], t.value, null, null, { from: t.from, to: t.to });
         const scripted = this.applyScripts(sym, [], t.value);
         // d^2(f, g) is a function with a square on its name, not a product
@@ -1064,19 +1080,20 @@ export class Parser {
     return args.at(-1)?.span.to ?? fallback;
   }
 
-  private parseArgs(): { args: Node[]; unknown: string | null } {
-    this.expect('lparen', '(');
+  private parseArgs(close: 'rparen' | 'rbrack' = 'rparen'): { args: Node[]; unknown: string | null } {
+    this.pos++; // the opening bracket, which the caller saw
+    const closeText = close === 'rparen' ? ')' : ']';
     const args: Node[] = [];
     let unknown: string | null = null;
-    if (this.kind() !== 'rparen') {
+    if (this.kind() !== close) {
       for (;;) {
         args.push(this.parseArgExpression());
         // P(X \neq Y) and f(x = 1): a relation inside the arguments is a
         // condition, not something the engine can evaluate. The call is
         // named and left unchecked.
         if (this.atRelation()) {
-          this.skipToCloseParen();
-          this.expect('rparen', ')');
+          this.skipToClose(close);
+          this.expect(close, closeText);
           unknown ??= 'a relation inside a group';
           return { args, unknown };
         }
@@ -1103,8 +1120,8 @@ export class Parser {
           unknown = 'a conditional distribution';
           args.push(this.parseArgExpression());
           if (this.atRelation()) {
-            this.skipToCloseParen();
-            this.expect('rparen', ')');
+            this.skipToClose(close);
+            this.expect(close, closeText);
             return { args, unknown };
           }
           if (this.kind() === 'comma' || this.kind() === 'semi') {
@@ -1116,7 +1133,7 @@ export class Parser {
         break;
       }
     }
-    this.expect('rparen', ')');
+    this.expect(close, closeText);
     return { args, unknown };
   }
 
@@ -1156,10 +1173,6 @@ export class Parser {
     }
   }
 
-  private skipToCloseParen(): void {
-    this.skipToClose('rparen');
-  }
-
   /**
    * A call, unless its arguments hold a conditional bar. The engine has no
    * model of a conditional distribution, so the row is read and left
@@ -1169,6 +1182,93 @@ export class Parser {
     const span = { from, to: this.closingParen(from, args) };
     if (unknown) return { k: 'raw', text: unknown, span };
     return { k: 'call', fn, args, span };
+  }
+
+  /** Is this name a value of the derivation: declared, or defined by a row above? */
+  private isDeclared(name: string): boolean {
+    return this.opts.knownValues?.has(name) ?? false;
+  }
+
+  /** Does the parenthesis that starts here hold a list or a condition, the way only a call does? */
+  private groupHasSeparator(): boolean {
+    let depth = 0;
+    for (let i = this.pos; i < this.tokens.length; i++) {
+      const t = this.tokens[i];
+      if (t.type === 'lparen' || t.type === 'lbrack' || t.type === 'lbrace') depth++;
+      else if (t.type === 'rparen' || t.type === 'rbrack' || t.type === 'rbrace') {
+        depth--;
+        if (depth === 0) return false;
+      } else if (depth === 1 && (t.type === 'comma' || t.type === 'semi' || (t.type === 'csym' && t.value === '|'))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * A function the engine knows, read from just after its name.
+   *
+   * It always takes an argument: `\log 6`, `\log|x|` and `\operatorname{tr}[A B]`
+   * used to read the name as a variable, and the identities that are linear in
+   * a variable, `\log 6 = 3 \log 2`, came back as checkmarks. Without brackets
+   * the argument is the run of factors that follows, the way it is typeset:
+   * `\log x y` is the log of the product, and a chip says so.
+   */
+  private parseFunction(fn: string, from: number): Node {
+    const raw = (text: string): Node => ({ k: 'raw', text, span: { from, to: this.tokens[this.pos - 1]?.to ?? from } });
+    let power: { value: { n: number; d: number }; span: Span } | null = null;
+    let base: Node | null = null;
+    while (this.kind() === 'sup' || this.kind() === 'sub') {
+      if (this.kind() === 'sup') {
+        this.pos++;
+        const sup = this.readSuperscript();
+        const kind = classifySuperscript(sup.text);
+        // \sin^{-1} is the arcsine to one reader and the cosecant to another
+        if (power || kind.kind !== 'power' || !/^\d+$/.test(kind.powerText)) {
+          return raw(`the superscript of \\${fn} is not read; put it on the argument or on the whole call`);
+        }
+        power = { value: powerValue(kind.powerText), span: sup.span };
+      } else {
+        this.pos++;
+        const sub = this.readSubscript();
+        if (base || fn !== 'log') return raw(`the subscript of \\${fn} is not read`);
+        base = new Parser(tokenize(sub.text), sub.text, this.opts).parseExpression();
+      }
+    }
+
+    let call: Node;
+    let note: string | undefined;
+    if (this.kind() === 'lparen' || this.kind() === 'lbrack') {
+      const { args, unknown } = this.parseArgs(this.kind() === 'lbrack' ? 'rbrack' : 'rparen');
+      call = this.makeCall(fn, from, args, unknown);
+    } else {
+      if (!this.startsOperand()) return raw(`\\${fn} without an argument`);
+      let arg = this.parsePostfix();
+      let factors = 1;
+      while (this.startsOperand() && !this.endsArgument()) {
+        const next = this.parsePostfix();
+        arg = { k: 'op', op: 'mul', args: [arg, next], span: { from: arg.span.from, to: next.span.to } };
+        factors++;
+      }
+      if (factors > 1) note = `the argument of \\${fn} is read as the whole product after it; use brackets to be sure`;
+      else if (this.kind() === 'lparen') note = `the argument of \\${fn} is read as ending before the bracket; use brackets to be sure`;
+      call = { k: 'call', fn, args: [arg], span: { from, to: arg.span.to } };
+    }
+    if (call.k === 'raw') return call;
+    if (base) {
+      const denominator: Node = { k: 'call', fn: 'log', args: [base], span: base.span };
+      call = { k: 'op', op: 'div', args: [call, denominator], span: call.span };
+    }
+    if (power) call = makePower(call, power.value, power.span, call.span);
+    return note ? { ...call, note } : call;
+  }
+
+  /** What ends the unbracketed argument of a function: a bracket, or another operator. */
+  private endsArgument(): boolean {
+    const t = this.cur;
+    if (t.type === 'lparen' || t.type === 'lbrack') return true;
+    if (t.type === 'ident') return t.value.length > 1 && this.isFnName(t.value);
+    return t.type === 'cmd' && (DEFAULT_FUNCTIONS.has(t.value) && t.value !== 'sigma' || ARGUMENT_ENDS.has(t.value));
   }
 
   private parseCommand(): Node {
@@ -1284,6 +1384,13 @@ export class Parser {
             span: { from: t.from, to: this.closingParen(t.to, [arg]) },
           };
         }
+        const lower = text.toLowerCase();
+        // `\operatorname{tr} A` and `\operatorname{tr}[A B]` are the trace,
+        // not a symbol called tr; `\operatorname{Var}[x]` is an expectation
+        const expectation = lower === 'e' || ((lower === 'var' || lower === 'cov') && this.kind() === 'lbrack');
+        if (!expectation && lower !== 'sigma' && DEFAULT_FUNCTIONS.has(lower) && !this.isDeclared(lower)) {
+          return this.parseFunction(lower, t.from);
+        }
         if (this.kind() === 'lparen') {
           const { args, unknown } = this.parseArgs();
           return this.makeCall(text.toLowerCase(), t.from, args, unknown);
@@ -1296,24 +1403,10 @@ export class Parser {
           }
           return scripted;
         }
-        // \operatorname{tr} A is the trace of A, not a symbol called
-        // \operatornametr: a known operator takes the next operand bare,
-        // the same as \det A (review 4.4)
-        const lower = text.toLowerCase();
-        if (this.isFnName(lower)) {
-          if (this.kind() === 'lbrace') {
-            const arg = this.parseGroupAsExpression();
-            return { k: 'call', fn: lower, args: [arg], span: { from: t.from, to: this.closingParen(t.to, [arg]) } };
-          }
-          const operand = this.kind();
-          if (
-            operand === 'ident' ||
-            operand === 'begin' ||
-            (operand === 'cmd' && !NON_OPERAND_COMMANDS.has(this.cur.value))
-          ) {
-            const arg = this.parsePrimary();
-            return { k: 'call', fn: lower, args: [arg], span: { from: t.from, to: this.closingParen(t.to, [arg]) } };
-          }
+        // an operator the engine does not know, with an operand after it, is
+        // a function it cannot evaluate: as a symbol, rank(2A) = 2 rank(A)
+        if (scripted.k === 'sym' && text.length > 1 && !this.isDeclared(scripted.name) && !this.isDeclared(text) && this.startsOperand()) {
+          return { k: 'raw', text: `the operator ${text} is not read`, span: scripted.span };
         }
         return scripted;
       }
@@ -1354,43 +1447,15 @@ export class Parser {
       case 'softmax':
       case 'conj': {
         this.pos++;
-        if (name === 'sigma' && this.kind() !== 'lparen') {
-          // \sigma on its own is the standard deviation
-          const sym = this.makeSym([], '\\sigma', null, null, { from: t.from, to: t.to });
-          return this.applyScripts(sym, [], '\\sigma');
+        if (name === 'sigma') {
+          // \sigma on its own is the standard deviation, and so is a declared one
+          if (this.kind() !== 'lparen' || this.isDeclared('\\sigma')) {
+            const sym = this.makeSym([], '\\sigma', null, null, { from: t.from, to: t.to });
+            return this.applyScripts(sym, [], '\\sigma');
+          }
+          return this.parseFunction('sigmoid', t.from);
         }
-        if (this.kind() === 'lparen') {
-          const { args, unknown } = this.parseArgs();
-          return this.makeCall(name === 'sigma' ? 'sigmoid' : name, t.from, args, unknown);
-        }
-        if (name === 'conj') {
-          // conj x without parens is conj of the next primary
-          const arg = this.parsePrimary();
-          return { k: 'call', fn: 'conj', args: [arg], span: { from: t.from, to: arg.span.to } };
-        }
-        if (this.kind() === 'lbrace') {
-          const arg = this.parseGroupAsExpression();
-          return { k: 'call', fn: name === 'sigma' ? 'sigmoid' : name, args: [arg], span: { from: t.from, to: this.closingParen(t.to, [arg]) } };
-        }
-        // \log x and \log\sigma(z): the argument is the next operand, and
-        // \det\begin{bmatrix}... takes the environment as its operand
-        // (review 4.3)
-        const nextKind = this.kind();
-        if (
-          nextKind === 'ident' ||
-          nextKind === 'begin' ||
-          (nextKind === 'cmd' && !NON_OPERAND_COMMANDS.has(this.cur.value))
-        ) {
-          const arg = this.parsePrimary();
-          return {
-            k: 'call',
-            fn: name === 'sigma' ? 'sigmoid' : name,
-            args: [arg],
-            span: { from: t.from, to: this.closingParen(t.to, [arg]) },
-          };
-        }
-        const sym = this.makeSym([], name, null, null, { from: t.from, to: t.to });
-        return this.applyScripts(sym, [], name);
+        return this.parseFunction(name, t.from);
       }
       case 'text': {
         this.pos++;
@@ -1407,7 +1472,16 @@ export class Parser {
       const scripted = this.applyScripts(sym, [], `\\${name}`);
       const power =
         scripted.k === 'op' && scripted.op === 'pow' && scripted.args[0]?.k === 'sym' ? scripted : null;
-      if (this.kind() === 'lparen' && (scripted.k === 'sym' || power)) {
+      const scriptedName = scripted.k === 'sym' ? scripted.name : `\\${name}`;
+      // `\lambda (A + B)` is a product when \lambda is a value, and an
+      // undeclared coefficient is read as one, with a chip
+      const factor =
+        !this.opts.knownFns?.has(scriptedName) &&
+        (this.isDeclared(scriptedName) || (COEFFICIENTS.has(name) && !this.groupHasSeparator()));
+      if (factor && this.kind() === 'lparen' && !this.isDeclared(scriptedName)) {
+        return { ...scripted, note: `\\${name}(...) is read as a product; declare \\${name} as a function if it is one` };
+      }
+      if (this.kind() === 'lparen' && !factor && (scripted.k === 'sym' || power)) {
         const { args, unknown } = this.parseArgs();
         const call = this.makeCall(`\\${name}`, t.from, args, unknown);
         const exponent = power?.args[1];

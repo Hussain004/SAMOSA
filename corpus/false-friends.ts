@@ -68,4 +68,8 @@ export const FALSE_FRIENDS: Array<FalseFriend> = [
     src: String.raw`\begin{pmatrix} A & B \end{pmatrix} = \begin{pmatrix} B & A \end{pmatrix}`,
     decls: 'A, B: n×n',
   },
+  { name: 'the log is not linear in its argument', src: String.raw`\log 6 = 3 \log 2`, caught: true },
+  { name: 'the exponential is not linear in its argument', src: String.raw`\exp[2 x] = 2 \exp[x]`, decls: 'x: scalar', caught: true },
+  { name: 'the determinant does not pull a scalar out once', src: String.raw`\det[2 A] = 2 \det[A]`, decls: 'A: n×n', caught: true },
+  { name: 'the log of a product is not a product with the log', src: String.raw`\log|x y| = |x| \log|y|`, decls: 'x, y: scalar', caught: true },
 ];

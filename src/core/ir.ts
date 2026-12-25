@@ -32,7 +32,7 @@ export type Op =
   | 'abs'
   | 'sqrtm';
 
-export type Node =
+export type Node = (
   | { k: 'num'; value: Rational; span: Span }
   | { k: 'sym'; name: string; display: string; span: Span }
   | { k: 'op'; op: Op; args: Node[]; span: Span }
@@ -58,7 +58,11 @@ export type Node =
   | { k: 'block'; rows: Node[][]; span: Span }
   | { k: 'piecewise'; cases: Array<{ condition: Node | null; value: Node }>; span: Span }
   | { k: 'cond'; lhs: Node; relation: Relation; rhs: Node; span: Span }
-  | { k: 'raw'; text: string; span: Span };
+  | { k: 'raw'; text: string; span: Span }
+) & {
+  /** how an ambiguous notation was read; the type pass turns it into a chip */
+  note?: string;
+};
 
 /** A definition, with the parameter names for calls. */
 export type Defs = Map<string, Node> & { params?: Map<string, string[]> };
