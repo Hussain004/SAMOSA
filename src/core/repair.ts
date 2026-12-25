@@ -812,33 +812,28 @@ function solveSmall(
   const k = idxs.length;
   const nEq = Math.min(8, flat.length);
   for (const subset of equationSubsets(nEq, k)) {
+    let x: ReturnType<typeof mat<number>>;
     try {
       const A = mat(k, k, (r, c) => terms[idxs[c]].entries[subset[r]]);
       const b = mat(k, 1, (r) => flat[subset[r]]);
-      const x = matSolve(field, A, b);
-      const coefs = idxs.map((_, c) => x.d[c]);
-      const accepted = coefs.map((c) => {
-        for (const s of SMALL_NICE_SCALES) {
-          const den = Math.abs(s % 1) > 0 ? 2 : 1;
-          const num = Math.abs(s % 1) > 0 ? (s < 0 ? -1 : 1) : s;
-          if (field.fromRational(num, den) === c) return s;
-        }
-        return null;
-      });
-      if (accepted.some((c) => c === null)) continue;
-      // exact on every equation, or it is nothing
-      let ok = true;
-      for (let e = 0; e < flat.length && ok; e++) {
-        let acc = 0;
-        for (let c = 0; c < k; c++) {
-          acc = field.add(acc, field.mul(x.d[c], terms[idxs[c]].entries[e]));
-        }
-        if (acc !== flat[e]) ok = false;
-      }
-      if (ok) return accepted as number[];
+      x = matSolve(field, A, b);
     } catch {
+      // these equations do not pin the coefficients down, others may
       continue;
     }
+    // They do pin them down, so x is the only candidate there is: a fit that
+    // is exact everywhere solves these equations too. A miss here is a miss
+    // for every other subset, and trying them all took up to twenty seconds.
+    const accepted = idxs.map(
+      (_, c) => SMALL_NICE_SCALES.find((s) => field.fromRational(s * 2, 2) === x.d[c]) ?? null,
+    );
+    if (accepted.some((c) => c === null)) return null;
+    for (let e = 0; e < flat.length; e++) {
+      let acc = 0;
+      for (let c = 0; c < k; c++) acc = field.add(acc, field.mul(x.d[c], terms[idxs[c]].entries[e]));
+      if (acc !== flat[e]) return null;
+    }
+    return accepted as number[];
   }
   return null;
 }
@@ -946,7 +941,7 @@ function matchesScaleValues(
 function niceScale(field: GFpField, value: number): { n: number; d: number } | null {
   for (let a = -12; a <= 12; a++) {
     for (let b = 1; b <= 12; b++) {
-      if (field.fromRational(a, b) === value) return { n: a, d: b };
+      if (field.mul(value, field.fromRational(b, 1)) === field.fromRational(a, 1)) return { n: a, d: b };
     }
   }
   return null;

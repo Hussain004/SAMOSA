@@ -857,6 +857,35 @@ var RELATION_COMMANDS = {
   indep: "other",
   independent: "other"
 };
+var COEFFICIENTS = /* @__PURE__ */ new Set([
+  "alpha",
+  "beta",
+  "gamma",
+  "delta",
+  "epsilon",
+  "varepsilon",
+  "eta",
+  "theta",
+  "kappa",
+  "lambda",
+  "nu",
+  "rho",
+  "tau",
+  "omega"
+]);
+var ARGUMENT_ENDS = /* @__PURE__ */ new Set([
+  "operatorname",
+  "mathrm",
+  "mathbb",
+  "frac",
+  "dfrac",
+  "tfrac",
+  "sum",
+  "prod",
+  "int",
+  "nabla",
+  "partial"
+]);
 var NON_OPERAND_COMMANDS = /* @__PURE__ */ new Set([
   ...Object.keys(RELATION_COMMANDS),
   "text",
@@ -1304,6 +1333,9 @@ var Parser = class _Parser {
           const inner2 = new _Parser(sup.tokens, "", this.opts).parseExpression();
           return { k: "call", fn: "exp", args: [inner2], span: { from: t.from, to: sup.span.to } };
         }
+        if (t.value.length > 1 && t.value !== "sigma" && DEFAULT_FUNCTIONS.has(t.value) && !this.isDeclared(t.value)) {
+          return this.parseFunction(t.value, t.from);
+        }
         const sym = this.makeSym([], t.value, null, null, { from: t.from, to: t.to });
         const scripted = this.applyScripts(sym, [], t.value);
         const power = scripted.k === "op" && scripted.op === "pow" && scripted.args[0]?.k === "sym" ? scripted : null;
@@ -1485,16 +1517,17 @@ var Parser = class _Parser {
     if (last && (last.type === "rparen" || last.type === "rbrack")) return last.to;
     return args.at(-1)?.span.to ?? fallback;
   }
-  parseArgs() {
-    this.expect("lparen", "(");
+  parseArgs(close = "rparen") {
+    this.pos++;
+    const closeText = close === "rparen" ? ")" : "]";
     const args = [];
     let unknown = null;
-    if (this.kind() !== "rparen") {
+    if (this.kind() !== close) {
       for (; ; ) {
         args.push(this.parseArgExpression());
         if (this.atRelation()) {
-          this.skipToCloseParen();
-          this.expect("rparen", ")");
+          this.skipToClose(close);
+          this.expect(close, closeText);
           unknown ??= "a relation inside a group";
           return { args, unknown };
         }
@@ -1516,8 +1549,8 @@ var Parser = class _Parser {
           unknown = "a conditional distribution";
           args.push(this.parseArgExpression());
           if (this.atRelation()) {
-            this.skipToCloseParen();
-            this.expect("rparen", ")");
+            this.skipToClose(close);
+            this.expect(close, closeText);
             return { args, unknown };
           }
           if (this.kind() === "comma" || this.kind() === "semi") {
@@ -1529,7 +1562,7 @@ var Parser = class _Parser {
         break;
       }
     }
-    this.expect("rparen", ")");
+    this.expect(close, closeText);
     return { args, unknown };
   }
   /**
@@ -1565,9 +1598,6 @@ var Parser = class _Parser {
       }
     }
   }
-  skipToCloseParen() {
-    this.skipToClose("rparen");
-  }
   /**
    * A call, unless its arguments hold a conditional bar. The engine has no
    * model of a conditional distribution, so the row is read and left
@@ -1577,6 +1607,87 @@ var Parser = class _Parser {
     const span = { from, to: this.closingParen(from, args) };
     if (unknown) return { k: "raw", text: unknown, span };
     return { k: "call", fn, args, span };
+  }
+  /** Is this name a value of the derivation: declared, or defined by a row above? */
+  isDeclared(name) {
+    return this.opts.knownValues?.has(name) ?? false;
+  }
+  /** Does the parenthesis that starts here hold a list or a condition, the way only a call does? */
+  groupHasSeparator() {
+    let depth = 0;
+    for (let i2 = this.pos; i2 < this.tokens.length; i2++) {
+      const t = this.tokens[i2];
+      if (t.type === "lparen" || t.type === "lbrack" || t.type === "lbrace") depth++;
+      else if (t.type === "rparen" || t.type === "rbrack" || t.type === "rbrace") {
+        depth--;
+        if (depth === 0) return false;
+      } else if (depth === 1 && (t.type === "comma" || t.type === "semi" || t.type === "csym" && t.value === "|")) {
+        return true;
+      }
+    }
+    return false;
+  }
+  /**
+   * A function the engine knows, read from just after its name.
+   *
+   * It always takes an argument: `\log 6`, `\log|x|` and `\operatorname{tr}[A B]`
+   * used to read the name as a variable, and the identities that are linear in
+   * a variable, `\log 6 = 3 \log 2`, came back as checkmarks. Without brackets
+   * the argument is the run of factors that follows, the way it is typeset:
+   * `\log x y` is the log of the product, and a chip says so.
+   */
+  parseFunction(fn, from) {
+    const raw = (text) => ({ k: "raw", text, span: { from, to: this.tokens[this.pos - 1]?.to ?? from } });
+    let power = null;
+    let base2 = null;
+    while (this.kind() === "sup" || this.kind() === "sub") {
+      if (this.kind() === "sup") {
+        this.pos++;
+        const sup = this.readSuperscript();
+        const kind = classifySuperscript(sup.text);
+        if (power || kind.kind !== "power" || !/^\d+$/.test(kind.powerText)) {
+          return raw(`the superscript of \\${fn} is not read; put it on the argument or on the whole call`);
+        }
+        power = { value: powerValue(kind.powerText), span: sup.span };
+      } else {
+        this.pos++;
+        const sub2 = this.readSubscript();
+        if (base2 || fn !== "log") return raw(`the subscript of \\${fn} is not read`);
+        base2 = new _Parser(tokenize(sub2.text), sub2.text, this.opts).parseExpression();
+      }
+    }
+    let call;
+    let note;
+    if (this.kind() === "lparen" || this.kind() === "lbrack") {
+      const { args, unknown } = this.parseArgs(this.kind() === "lbrack" ? "rbrack" : "rparen");
+      call = this.makeCall(fn, from, args, unknown);
+    } else {
+      if (!this.startsOperand()) return raw(`\\${fn} without an argument`);
+      let arg = this.parsePostfix();
+      let factors = 1;
+      while (this.startsOperand() && !this.endsArgument()) {
+        const next = this.parsePostfix();
+        arg = { k: "op", op: "mul", args: [arg, next], span: { from: arg.span.from, to: next.span.to } };
+        factors++;
+      }
+      if (factors > 1) note = `the argument of \\${fn} is read as the whole product after it; use brackets to be sure`;
+      else if (this.kind() === "lparen") note = `the argument of \\${fn} is read as ending before the bracket; use brackets to be sure`;
+      call = { k: "call", fn, args: [arg], span: { from, to: arg.span.to } };
+    }
+    if (call.k === "raw") return call;
+    if (base2) {
+      const denominator = { k: "call", fn: "log", args: [base2], span: base2.span };
+      call = { k: "op", op: "div", args: [call, denominator], span: call.span };
+    }
+    if (power) call = makePower(call, power.value, power.span, call.span);
+    return note ? { ...call, note } : call;
+  }
+  /** What ends the unbracketed argument of a function: a bracket, or another operator. */
+  endsArgument() {
+    const t = this.cur;
+    if (t.type === "lparen" || t.type === "lbrack") return true;
+    if (t.type === "ident") return t.value.length > 1 && this.isFnName(t.value);
+    return t.type === "cmd" && (DEFAULT_FUNCTIONS.has(t.value) && t.value !== "sigma" || ARGUMENT_ENDS.has(t.value));
   }
   parseCommand() {
     const t = this.cur;
@@ -1675,6 +1786,11 @@ var Parser = class _Parser {
             span: { from: t.from, to: this.closingParen(t.to, [arg]) }
           };
         }
+        const lower = text.toLowerCase();
+        const expectation = lower === "e" || (lower === "var" || lower === "cov") && this.kind() === "lbrack";
+        if (!expectation && lower !== "sigma" && DEFAULT_FUNCTIONS.has(lower) && !this.isDeclared(lower)) {
+          return this.parseFunction(lower, t.from);
+        }
         if (this.kind() === "lparen") {
           const { args, unknown } = this.parseArgs();
           return this.makeCall(text.toLowerCase(), t.from, args, unknown);
@@ -1687,17 +1803,8 @@ var Parser = class _Parser {
           }
           return scripted;
         }
-        const lower = text.toLowerCase();
-        if (this.isFnName(lower)) {
-          if (this.kind() === "lbrace") {
-            const arg = this.parseGroupAsExpression();
-            return { k: "call", fn: lower, args: [arg], span: { from: t.from, to: this.closingParen(t.to, [arg]) } };
-          }
-          const operand2 = this.kind();
-          if (operand2 === "ident" || operand2 === "begin" || operand2 === "cmd" && !NON_OPERAND_COMMANDS.has(this.cur.value)) {
-            const arg = this.parsePrimary();
-            return { k: "call", fn: lower, args: [arg], span: { from: t.from, to: this.closingParen(t.to, [arg]) } };
-          }
+        if (scripted.k === "sym" && text.length > 1 && !this.isDeclared(scripted.name) && !this.isDeclared(text) && this.startsOperand()) {
+          return { k: "raw", text: `the operator ${text} is not read`, span: scripted.span };
         }
         return scripted;
       }
@@ -1733,34 +1840,14 @@ var Parser = class _Parser {
       case "softmax":
       case "conj": {
         this.pos++;
-        if (name === "sigma" && this.kind() !== "lparen") {
-          const sym2 = this.makeSym([], "\\sigma", null, null, { from: t.from, to: t.to });
-          return this.applyScripts(sym2, [], "\\sigma");
+        if (name === "sigma") {
+          if (this.kind() !== "lparen" || this.isDeclared("\\sigma")) {
+            const sym = this.makeSym([], "\\sigma", null, null, { from: t.from, to: t.to });
+            return this.applyScripts(sym, [], "\\sigma");
+          }
+          return this.parseFunction("sigmoid", t.from);
         }
-        if (this.kind() === "lparen") {
-          const { args, unknown } = this.parseArgs();
-          return this.makeCall(name === "sigma" ? "sigmoid" : name, t.from, args, unknown);
-        }
-        if (name === "conj") {
-          const arg = this.parsePrimary();
-          return { k: "call", fn: "conj", args: [arg], span: { from: t.from, to: arg.span.to } };
-        }
-        if (this.kind() === "lbrace") {
-          const arg = this.parseGroupAsExpression();
-          return { k: "call", fn: name === "sigma" ? "sigmoid" : name, args: [arg], span: { from: t.from, to: this.closingParen(t.to, [arg]) } };
-        }
-        const nextKind = this.kind();
-        if (nextKind === "ident" || nextKind === "begin" || nextKind === "cmd" && !NON_OPERAND_COMMANDS.has(this.cur.value)) {
-          const arg = this.parsePrimary();
-          return {
-            k: "call",
-            fn: name === "sigma" ? "sigmoid" : name,
-            args: [arg],
-            span: { from: t.from, to: this.closingParen(t.to, [arg]) }
-          };
-        }
-        const sym = this.makeSym([], name, null, null, { from: t.from, to: t.to });
-        return this.applyScripts(sym, [], name);
+        return this.parseFunction(name, t.from);
       }
       case "text": {
         this.pos++;
@@ -1775,7 +1862,12 @@ var Parser = class _Parser {
       const sym = this.makeSym([], `\\${name}`, null, null, { from: t.from, to: t.to });
       const scripted = this.applyScripts(sym, [], `\\${name}`);
       const power = scripted.k === "op" && scripted.op === "pow" && scripted.args[0]?.k === "sym" ? scripted : null;
-      if (this.kind() === "lparen" && (scripted.k === "sym" || power)) {
+      const scriptedName = scripted.k === "sym" ? scripted.name : `\\${name}`;
+      const factor = !this.opts.knownFns?.has(scriptedName) && (this.isDeclared(scriptedName) || COEFFICIENTS.has(name) && !this.groupHasSeparator());
+      if (factor && this.kind() === "lparen" && !this.isDeclared(scriptedName)) {
+        return { ...scripted, note: `\\${name}(...) is read as a product; declare \\${name} as a function if it is one` };
+      }
+      if (this.kind() === "lparen" && !factor && (scripted.k === "sym" || power)) {
         const { args, unknown } = this.parseArgs();
         const call = this.makeCall(`\\${name}`, t.from, args, unknown);
         const exponent = power?.args[1];
@@ -3813,8 +3905,13 @@ function isMatrix(t) {
 function isScalar(t) {
   return t.t === "scalar";
 }
+function addNote(ctx, message, span) {
+  if (ctx.chips.some((c) => c.id === "reading" && c.message === message)) return;
+  ctx.chips.push({ id: "reading", message, span });
+}
 var CONSTANTS = /* @__PURE__ */ new Set(["e", "pi", "\\pi", "i", "j"]);
 function inferType(ctx, node) {
+  if (node.note) addNote(ctx, node.note, node.span);
   switch (node.k) {
     case "num":
       return { t: "scalar" };
@@ -13897,32 +13994,24 @@ function solveSmall(field, terms, idxs, flat) {
   const k = idxs.length;
   const nEq = Math.min(8, flat.length);
   for (const subset of equationSubsets(nEq, k)) {
+    let x2;
     try {
       const A = mat(k, k, (r, c) => terms[idxs[c]].entries[subset[r]]);
       const b = mat(k, 1, (r) => flat[subset[r]]);
-      const x2 = matSolve(field, A, b);
-      const coefs = idxs.map((_, c) => x2.d[c]);
-      const accepted = coefs.map((c) => {
-        for (const s of SMALL_NICE_SCALES) {
-          const den = Math.abs(s % 1) > 0 ? 2 : 1;
-          const num = Math.abs(s % 1) > 0 ? s < 0 ? -1 : 1 : s;
-          if (field.fromRational(num, den) === c) return s;
-        }
-        return null;
-      });
-      if (accepted.some((c) => c === null)) continue;
-      let ok = true;
-      for (let e = 0; e < flat.length && ok; e++) {
-        let acc = 0;
-        for (let c = 0; c < k; c++) {
-          acc = field.add(acc, field.mul(x2.d[c], terms[idxs[c]].entries[e]));
-        }
-        if (acc !== flat[e]) ok = false;
-      }
-      if (ok) return accepted;
+      x2 = matSolve(field, A, b);
     } catch {
       continue;
     }
+    const accepted = idxs.map(
+      (_, c) => SMALL_NICE_SCALES.find((s) => field.fromRational(s * 2, 2) === x2.d[c]) ?? null
+    );
+    if (accepted.some((c) => c === null)) return null;
+    for (let e = 0; e < flat.length; e++) {
+      let acc = 0;
+      for (let c = 0; c < k; c++) acc = field.add(acc, field.mul(x2.d[c], terms[idxs[c]].entries[e]));
+      if (acc !== flat[e]) return null;
+    }
+    return accepted;
   }
   return null;
 }
@@ -14000,7 +14089,7 @@ function matchesScaleValues(field, termValues, samples) {
 function niceScale(field, value) {
   for (let a = -12; a <= 12; a++) {
     for (let b = 1; b <= 12; b++) {
-      if (field.fromRational(a, b) === value) return { n: a, d: b };
+      if (field.mul(value, field.fromRational(b, 1)) === field.fromRational(a, 1)) return { n: a, d: b };
     }
   }
   return null;
