@@ -280,7 +280,7 @@
     },
     {
       "name": "the powers under a sum are different powers",
-      "src": "\\sum_{i=1}^{3} x^i = 3 x^i",
+      "src": "\\sum_{i=1}^{3} x^i = 3 x^2",
       "decls": "x: scalar"
     },
     {

@@ -67,7 +67,7 @@ is missing, the step is unchecked, which is honest, never a checkmark.
 | the off diagonal block of a triangular inverse has a sign | `\begin{pmatrix} A & B \\ 0 & D \end{pmatrix}^{-1} = \begin{pmatrix} A^{-1} & A^{-1} B D^{-1} \\ 0 & D^{-1} \end{pmatrix}` |
 | the sum of a family is not three times one member | `\sum_{i=1}^{3} x_i = 3 x_i` |
 | the sum of the products is not the product of the sums, over three | `\sum_{i=1}^{3} a_i b_i = \frac{1}{3} \sum_{i=1}^{3} a_i \sum_{i=1}^{3} b_i` |
-| the powers under a sum are different powers | `\sum_{i=1}^{3} x^i = 3 x^i` |
+| the powers under a sum are different powers | `\sum_{i=1}^{3} x^i = 3 x^2` |
 | a formula for the sum of squares that is right at n = 2, 3 and 4 | `\sum_{i=1}^{n} i^2 = \frac{7 n^2 - 17 n + 16}{2}` |
 | the power of a sum is not the sum of the powers | `(x + y)^n = x^n + y^n` |
 | a square root of a square keeps no sign, the fourth symbol included | `a + b + c + \sqrt{x^2} = a + b + c + x` |
